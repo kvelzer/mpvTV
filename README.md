@@ -1,5 +1,5 @@
 # mpvTV
-![GitHub release (latest by date)](https://img.shields.io/github/v/release/kvelzer/mpvTV)
+[![GitHub release (latest by date)](https://img.shields.io/github/v/release/kvelzer/mpvTV)](https://github.com/kvelzer/mpvTV/releases/latest)
 
 **mpvTV** is an independent, unofficial, open-source video player for **Android TV** and **Android phones/tablets** (Android 5.0 / API 21 through Android 15 / API 35, `armeabi-v7a` and `arm64-v8a`), powered by source-built **libmpv** and **FFmpeg** (`io.github.kvelzer.mpvtv`, `GPL-3.0-or-later`).
 
