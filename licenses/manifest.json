@@ -1,0 +1,1160 @@
+{
+  "schema": 1,
+  "source_lock_sha256": "23c6561af49bd4e7faec6ae049ce75cb5f8879c5a5aca4a67c00f346b6020c3c",
+  "scope": "Pinned engine, font, and selected nested notices; accompanied by complete Corresponding Source on binary release.",
+  "sources": [
+    {
+      "name": "ffmpeg",
+      "commit": "db69d06eeeab4f46da15030a80d539efb4503ca8",
+      "url": "https://github.com/FFmpeg/FFmpeg.git",
+      "role": "bundled engine",
+      "license_label_from_lock": "LGPL-3.0-or-later configured (--enable-version3 for Apache-licensed Mbed TLS3)"
+    },
+    {
+      "name": "dav1d",
+      "commit": "42b2b24fb8819f1ed3643aa9cf2a62f03868e3aa",
+      "url": "https://github.com/videolan/dav1d.git",
+      "role": "bundled engine",
+      "license_label_from_lock": "BSD-2-Clause"
+    },
+    {
+      "name": "libass",
+      "commit": "e46aedea0a0d17da4c4ef49d84b94a7994664ab5",
+      "url": "https://github.com/libass/libass.git",
+      "role": "bundled engine",
+      "license_label_from_lock": "ISC"
+    },
+    {
+      "name": "freetype",
+      "commit": "42608f77f20749dd6ddc9e0536788eaad70ea4b5",
+      "url": "https://github.com/freetype/freetype.git",
+      "role": "bundled engine",
+      "license_label_from_lock": "FTL or GPL-2.0-or-later"
+    },
+    {
+      "name": "fribidi",
+      "commit": "68162babff4f39c4e2dc164a5e825af93bda9983",
+      "url": "https://github.com/fribidi/fribidi.git",
+      "role": "bundled engine",
+      "license_label_from_lock": "LGPL-2.1-or-later"
+    },
+    {
+      "name": "harfbuzz",
+      "commit": "7b27c8edd46c674e01dd226fa9e1aa7549f5c436",
+      "url": "https://github.com/harfbuzz/harfbuzz.git",
+      "role": "bundled engine",
+      "license_label_from_lock": "MIT"
+    },
+    {
+      "name": "libplacebo",
+      "commit": "1fd3c7bde7b943fe8985c893310b5269a09b46c5",
+      "url": "https://github.com/haasn/libplacebo.git",
+      "role": "bundled engine",
+      "license_label_from_lock": "LGPL-2.1-or-later"
+    },
+    {
+      "name": "mbedtls",
+      "commit": "c765c831e5c2a0971410692f92f7a81d6ec65ec2",
+      "url": "https://github.com/Mbed-TLS/mbedtls.git",
+      "role": "bundled engine",
+      "license_label_from_lock": "Apache-2.0 OR GPL-2.0-or-later"
+    },
+    {
+      "name": "libunibreak",
+      "commit": "304585d8e2d63187507368d612c3d5fff1486368",
+      "url": "https://github.com/adah1972/libunibreak.git",
+      "role": "bundled engine",
+      "license_label_from_lock": "Zlib"
+    },
+    {
+      "name": "mpv",
+      "commit": "a0fba7be57f3822d967b04f0f6b6d6341e7516e7",
+      "url": "https://github.com/mpv-player/mpv.git",
+      "role": "bundled engine",
+      "license_label_from_lock": "GPL-2.0-or-later configured; optional LGPL build requires separate audit"
+    },
+    {
+      "name": "libcxx-charconv",
+      "commit": "3b5b5c1ec4a3095ab096dd780e84d7ab81f3d7ff",
+      "url": "https://github.com/llvm/llvm-project.git",
+      "role": "bundled engine",
+      "license_label_from_lock": "Apache-2.0 WITH LLVM-exception"
+    },
+    {
+      "name": "compiler-rt",
+      "commit": "3b5b5c1ec4a3095ab096dd780e84d7ab81f3d7ff",
+      "url": "https://github.com/llvm/llvm-project.git",
+      "role": "source-built compiler support",
+      "license_label_from_lock": "Apache-2.0 WITH LLVM-exception"
+    },
+    {
+      "name": "cmake",
+      "commit": "3b5b5c1ec4a3095ab096dd780e84d7ab81f3d7ff",
+      "url": "https://github.com/llvm/llvm-project.git",
+      "role": "build-only CMake modules",
+      "license_label_from_lock": "Apache-2.0 WITH LLVM-exception"
+    },
+    {
+      "name": "bionic-crt",
+      "commit": "a8b8cd7be9ddb06a90cc30dadfc9f6100e614201",
+      "url": "https://android.googlesource.com/platform/bionic",
+      "role": "source-built shared-object CRT support",
+      "license_label_from_lock": "BSD-2-Clause source units; BSD-3-Clause ARM64 assembly header; Apache-2.0 pthread_atfork header (API23 branch excluded at API21)"
+    }
+  ],
+  "configured_engines": [
+    {
+      "abi": "armeabi-v7a",
+      "mpv_gpl": true,
+      "ffmpeg_license": "LGPL version 3 or later",
+      "engine_sha256": "3c33d5cf8f59c60e57a1a601a80b4b67dbbfb2e0b21e51f503614715256ed24e",
+      "needed_os_libraries": [
+        "libOpenSLES.so",
+        "libEGL.so",
+        "libm.so",
+        "libdl.so",
+        "libandroid.so",
+        "libmediandk.so",
+        "libz.so",
+        "liblog.so",
+        "libc.so"
+      ],
+      "verification_sha256": "5869b02e087e581259d1dd18690fe1f26a7c2c0ff783b7ecee768d2c6416c6bf"
+    },
+    {
+      "abi": "arm64-v8a",
+      "mpv_gpl": true,
+      "ffmpeg_license": "LGPL version 3 or later",
+      "engine_sha256": "60c96fa0d4ca1ed943b5294085bcf0d20eb6d3f818bcdb69885412120df088c3",
+      "needed_os_libraries": [
+        "libOpenSLES.so",
+        "libEGL.so",
+        "libm.so",
+        "libdl.so",
+        "libandroid.so",
+        "libmediandk.so",
+        "libz.so",
+        "liblog.so",
+        "libc.so"
+      ],
+      "verification_sha256": "467850815cda25fe6d6a9efa06255b69159e00fa558fb88cd40bb68614b0916a"
+    }
+  ],
+  "files": [
+    {
+      "export": "CC0-1.0.txt",
+      "component": "cc0",
+      "source_path": "licenses/CC0-1.0.txt",
+      "source_sha256": "819f0064c04066ea2e40642358dee5f01478da482c8185f086ed29199cb91a61",
+      "export_sha256": "819f0064c04066ea2e40642358dee5f01478da482c8185f086ed29199cb91a61",
+      "bytes": 7284,
+      "mode": "full",
+      "source_byte_spans": []
+    },
+    {
+      "export": "bionic-crt/crtbegin_so.c",
+      "component": "bionic-crt",
+      "source_path": ".tools/engine-src/bionic-crt/crtbegin_so.c",
+      "source_sha256": "7339e128550f8f90a254fef776c8a23b96a13190e93981cb20a588a2e6342bf3",
+      "export_sha256": "7339e128550f8f90a254fef776c8a23b96a13190e93981cb20a588a2e6342bf3",
+      "bytes": 2936,
+      "mode": "full",
+      "source_byte_spans": []
+    },
+    {
+      "export": "bionic-crt/headers/__dso_handle_so.h.notice",
+      "component": "bionic-crt",
+      "source_path": ".tools/engine-src/bionic-crt/__dso_handle_so.h",
+      "source_sha256": "50b6bbb9aaa1692175e45839c0b90810a962449d0b9842960caf8119595bdc32",
+      "export_sha256": "731a04a708930110daa07fcda8fc72c46fa30aecd23c7eb0c6501f5d602b26a7",
+      "bytes": 1749,
+      "mode": "leading-comments",
+      "source_byte_spans": [
+        {
+          "start_byte": 0,
+          "end_byte_exclusive": 1749
+        }
+      ]
+    },
+    {
+      "export": "bionic-crt/headers/atexit.h.notice",
+      "component": "bionic-crt",
+      "source_path": ".tools/engine-src/bionic-crt/atexit.h",
+      "source_sha256": "8671df24f92b375fe8ff233e88d5b55f01e91c608ee838045431444101bf70af",
+      "export_sha256": "1b4cbf8888823679aa26445e89d63b72d035878d90f926b698d2558f56930cfe",
+      "bytes": 1399,
+      "mode": "leading-comments",
+      "source_byte_spans": [
+        {
+          "start_byte": 0,
+          "end_byte_exclusive": 1399
+        }
+      ]
+    },
+    {
+      "export": "bionic-crt/headers/crtbegin_so.c.notice",
+      "component": "bionic-crt",
+      "source_path": ".tools/engine-src/bionic-crt/crtbegin_so.c",
+      "source_sha256": "7339e128550f8f90a254fef776c8a23b96a13190e93981cb20a588a2e6342bf3",
+      "export_sha256": "1b4cbf8888823679aa26445e89d63b72d035878d90f926b698d2558f56930cfe",
+      "bytes": 1399,
+      "mode": "leading-comments",
+      "source_byte_spans": [
+        {
+          "start_byte": 0,
+          "end_byte_exclusive": 1399
+        }
+      ]
+    },
+    {
+      "export": "bionic-crt/headers/crtbrand.S.notice",
+      "component": "bionic-crt",
+      "source_path": ".tools/engine-src/bionic-crt/crtbrand.S",
+      "source_sha256": "c4d083478b33ee6c44113fb8dbecd5a156226ab98eed780a2aa7f11e534c8bcb",
+      "export_sha256": "0c89584a506397667fd8d1280e8ccc60313d11c6fd853037758cbbc3c8434d0d",
+      "bytes": 1399,
+      "mode": "leading-comments",
+      "source_byte_spans": [
+        {
+          "start_byte": 0,
+          "end_byte_exclusive": 1399
+        }
+      ]
+    },
+    {
+      "export": "bionic-crt/headers/crtend_so.S.notice",
+      "component": "bionic-crt",
+      "source_path": ".tools/engine-src/bionic-crt/crtend_so.S",
+      "source_sha256": "9063be0da8c746bdd5e98c967c52cc658e96d7434ba2829ea01cbbc6639c1a04",
+      "export_sha256": "352c06dfaf4c988098b19ca682315bd2ca89a4113c62747611de09526c022308",
+      "bytes": 1399,
+      "mode": "leading-comments",
+      "source_byte_spans": [
+        {
+          "start_byte": 0,
+          "end_byte_exclusive": 1399
+        }
+      ]
+    },
+    {
+      "export": "bionic-crt/headers/private/bionic_asm_arm64.h.notice",
+      "component": "bionic-crt",
+      "source_path": ".tools/engine-src/bionic-crt/private/bionic_asm_arm64.h",
+      "source_sha256": "c1c141e1463072e8181fd13936a99edb1599486904a3876bf981aa322a6f3ccc",
+      "export_sha256": "22a3fdf8c24fc8ba8d24c935aad860fcbd4efc6be15d6c85878a077b1e4d6906",
+      "bytes": 1838,
+      "mode": "leading-comments",
+      "source_byte_spans": [
+        {
+          "start_byte": 0,
+          "end_byte_exclusive": 1838
+        }
+      ]
+    },
+    {
+      "export": "bionic-crt/headers/private/bionic_asm_note.h.notice",
+      "component": "bionic-crt",
+      "source_path": ".tools/engine-src/bionic-crt/private/bionic_asm_note.h",
+      "source_sha256": "57e505697ec2ab18ceda59187db33b7a9c829a9180a8721fea3afa24958b8cf1",
+      "export_sha256": "7bde8d910bf185efc08b929966a6167e2d31db92d26b9316a116333fd3eda001",
+      "bytes": 1399,
+      "mode": "leading-comments",
+      "source_byte_spans": [
+        {
+          "start_byte": 0,
+          "end_byte_exclusive": 1399
+        }
+      ]
+    },
+    {
+      "export": "bionic-crt/headers/pthread_atfork.h.notice",
+      "component": "bionic-crt",
+      "source_path": ".tools/engine-src/bionic-crt/pthread_atfork.h",
+      "source_sha256": "bdc11ac701a0847a51a7e93760bb0fe12389b8d25b36080f1e0d1fb7ba07e2b1",
+      "export_sha256": "e081bda231545d6f93187bf60336a919e99cc4bb7d2e0bd10048d5f7217c9122",
+      "bytes": 621,
+      "mode": "leading-comments",
+      "source_byte_spans": [
+        {
+          "start_byte": 0,
+          "end_byte_exclusive": 621
+        }
+      ]
+    },
+    {
+      "export": "cmake/LICENSE.txt",
+      "component": "cmake",
+      "source_path": ".tools/engine-src/cmake/../compiler-rt/LICENSE.TXT",
+      "source_sha256": "1a8f1058753f1ba890de984e48f0242a3a5c29a6a8f2ed9fd813f36985387e8d",
+      "export_sha256": "1a8f1058753f1ba890de984e48f0242a3a5c29a6a8f2ed9fd813f36985387e8d",
+      "bytes": 16708,
+      "mode": "full",
+      "source_byte_spans": []
+    },
+    {
+      "export": "compiler-rt/LICENSE.TXT",
+      "component": "compiler-rt",
+      "source_path": ".tools/engine-src/compiler-rt/LICENSE.TXT",
+      "source_sha256": "1a8f1058753f1ba890de984e48f0242a3a5c29a6a8f2ed9fd813f36985387e8d",
+      "export_sha256": "1a8f1058753f1ba890de984e48f0242a3a5c29a6a8f2ed9fd813f36985387e8d",
+      "bytes": 16708,
+      "mode": "full",
+      "source_byte_spans": []
+    },
+    {
+      "export": "dav1d/COPYING",
+      "component": "dav1d",
+      "source_path": ".tools/engine-src/dav1d/COPYING",
+      "source_sha256": "b327887de263238deaa80c34cdd2ff3e0ba1d35db585ce14a37ce3e74ee389e9",
+      "export_sha256": "b327887de263238deaa80c34cdd2ff3e0ba1d35db585ce14a37ce3e74ee389e9",
+      "bytes": 1317,
+      "mode": "full",
+      "source_byte_spans": []
+    },
+    {
+      "export": "ffmpeg/COPYING.GPLv3",
+      "component": "ffmpeg",
+      "source_path": ".tools/engine-src/ffmpeg/COPYING.GPLv3",
+      "source_sha256": "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903",
+      "export_sha256": "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903",
+      "bytes": 35147,
+      "mode": "full",
+      "source_byte_spans": []
+    },
+    {
+      "export": "ffmpeg/COPYING.LGPLv2.1",
+      "component": "ffmpeg",
+      "source_path": ".tools/engine-src/ffmpeg/COPYING.LGPLv2.1",
+      "source_sha256": "b634ab5640e258563c536e658cad87080553df6f34f62269a21d554844e58bfe",
+      "export_sha256": "b634ab5640e258563c536e658cad87080553df6f34f62269a21d554844e58bfe",
+      "bytes": 26526,
+      "mode": "full",
+      "source_byte_spans": []
+    },
+    {
+      "export": "ffmpeg/COPYING.LGPLv3",
+      "component": "ffmpeg",
+      "source_path": ".tools/engine-src/ffmpeg/COPYING.LGPLv3",
+      "source_sha256": "da7eabb7bafdf7d3ae5e9f223aa5bdc1eece45ac569dc21b3b037520b4464768",
+      "export_sha256": "da7eabb7bafdf7d3ae5e9f223aa5bdc1eece45ac569dc21b3b037520b4464768",
+      "bytes": 7651,
+      "mode": "full",
+      "source_byte_spans": []
+    },
+    {
+      "export": "ffmpeg/LICENSE.md",
+      "component": "ffmpeg",
+      "source_path": ".tools/engine-src/ffmpeg/LICENSE.md",
+      "source_sha256": "cb48bf09a11f5fb576cddb0431c8f5ed0a60157a9ec942adffc13907cbe083f2",
+      "export_sha256": "cb48bf09a11f5fb576cddb0431c8f5ed0a60157a9ec942adffc13907cbe083f2",
+      "bytes": 4376,
+      "mode": "full",
+      "source_byte_spans": []
+    },
+    {
+      "export": "ffmpeg/headers/libavcodec/jfdctfst.c.notice",
+      "component": "ffmpeg",
+      "source_path": ".tools/engine-src/ffmpeg/libavcodec/jfdctfst.c",
+      "source_sha256": "ead72c605ae80a82034ed59f84f41c7b501968798c9f0b4b39161c31a0c01deb",
+      "export_sha256": "a64fb0a19dcb5b0771b8884a5a1323c1778b48e30b84b2174fa405171623b529",
+      "bytes": 3450,
+      "mode": "leading-comments",
+      "source_byte_spans": [
+        {
+          "start_byte": 0,
+          "end_byte_exclusive": 3450
+        }
+      ]
+    },
+    {
+      "export": "ffmpeg/headers/libavcodec/jfdctint_template.c.notice",
+      "component": "ffmpeg",
+      "source_path": ".tools/engine-src/ffmpeg/libavcodec/jfdctint_template.c",
+      "source_sha256": "09920f49711889af8d0ae166c57b22b9451985e619ae887c72fae22df105bd99",
+      "export_sha256": "ad2135942918d03a1fc5496ff0eb97f651ecfc1d01c50c0cb23eff347cd51838",
+      "bytes": 3005,
+      "mode": "leading-comments",
+      "source_byte_spans": [
+        {
+          "start_byte": 0,
+          "end_byte_exclusive": 3005
+        }
+      ]
+    },
+    {
+      "export": "ffmpeg/headers/libavcodec/jrevdct.c.notice",
+      "component": "ffmpeg",
+      "source_path": ".tools/engine-src/ffmpeg/libavcodec/jrevdct.c",
+      "source_sha256": "8b63f07d8dd5360c73ee85acdefe7d7122dc806e6c49321cb7d5ef93b5cc1082",
+      "export_sha256": "9daff0c039515e2f9fac83df057c5ac655c8a33a70ca5366e3774dc969841e48",
+      "bytes": 3092,
+      "mode": "leading-comments",
+      "source_byte_spans": [
+        {
+          "start_byte": 0,
+          "end_byte_exclusive": 3092
+        }
+      ]
+    },
+    {
+      "export": "freetype/LICENSE.TXT",
+      "component": "freetype",
+      "source_path": ".tools/engine-src/freetype/LICENSE.TXT",
+      "source_sha256": "2e3bbb7d7c5c396368dd0853a790ec29ce5b8647163dde42a0493fb0d6556b2b",
+      "export_sha256": "2e3bbb7d7c5c396368dd0853a790ec29ce5b8647163dde42a0493fb0d6556b2b",
+      "bytes": 2074,
+      "mode": "full",
+      "source_byte_spans": []
+    },
+    {
+      "export": "freetype/docs/FTL.TXT",
+      "component": "freetype",
+      "source_path": ".tools/engine-src/freetype/docs/FTL.TXT",
+      "source_sha256": "08c135755dd589039470f1fdbb400daaabaaa50d0b366d19cebff4d22986baa1",
+      "export_sha256": "08c135755dd589039470f1fdbb400daaabaaa50d0b366d19cebff4d22986baa1",
+      "bytes": 6743,
+      "mode": "full",
+      "source_byte_spans": []
+    },
+    {
+      "export": "freetype/docs/GPLv2.TXT",
+      "component": "freetype",
+      "source_path": ".tools/engine-src/freetype/docs/GPLv2.TXT",
+      "source_sha256": "c4120c6752c910c299e3bd9cb3a46ff262c268303ca2069b61f92f10a5656c18",
+      "export_sha256": "c4120c6752c910c299e3bd9cb3a46ff262c268303ca2069b61f92f10a5656c18",
+      "bytes": 17994,
+      "mode": "full",
+      "source_byte_spans": []
+    },
+    {
+      "export": "freetype/headers/include/freetype/freetype.h.notice",
+      "component": "freetype",
+      "source_path": ".tools/engine-src/freetype/include/freetype/freetype.h",
+      "source_sha256": "b8d8b9e32b2956cce3a9c5d9b8d18041fb7451acb747805c20b62bf1b4804cdb",
+      "export_sha256": "722d5c0562901d18132c7bdef99b3ed8f4678c3b8bb78429adb7f3b8cae1d32e",
+      "bytes": 567,
+      "mode": "leading-comments",
+      "source_byte_spans": [
+        {
+          "start_byte": 0,
+          "end_byte_exclusive": 567
+        }
+      ]
+    },
+    {
+      "export": "freetype/headers/include/freetype/internal/fthash.h.notice",
+      "component": "freetype",
+      "source_path": ".tools/engine-src/freetype/include/freetype/internal/fthash.h",
+      "source_sha256": "351299f86d56190d44c829deb70256c3343b9da416f0451c6aabd4586b174dbe",
+      "export_sha256": "babfa807f7b7a3d77b5cc25449b9216ba9de55a595bea7b744be5cda96b5b77f",
+      "bytes": 1595,
+      "mode": "leading-comments",
+      "source_byte_spans": [
+        {
+          "start_byte": 0,
+          "end_byte_exclusive": 1595
+        }
+      ]
+    },
+    {
+      "export": "freetype/headers/src/autofit/ft-hb.c.notice",
+      "component": "freetype",
+      "source_path": ".tools/engine-src/freetype/src/autofit/ft-hb.c",
+      "source_sha256": "65c23597427a2954bed2145191d2f129fe26b6f290d371b900628ac0c6b5af37",
+      "export_sha256": "3acc5f02921414572e1305ca34ed0a8edb4aeef9e63e99ff4fae2ccad5a4458d",
+      "bytes": 1149,
+      "mode": "leading-comments",
+      "source_byte_spans": [
+        {
+          "start_byte": 0,
+          "end_byte_exclusive": 1149
+        }
+      ]
+    },
+    {
+      "export": "freetype/headers/src/autofit/ft-hb.h.notice",
+      "component": "freetype",
+      "source_path": ".tools/engine-src/freetype/src/autofit/ft-hb.h",
+      "source_sha256": "6f21bd19ea7d53accc407a3dbd18648de36940cfabf235e4970f009f7a4def04",
+      "export_sha256": "3acc5f02921414572e1305ca34ed0a8edb4aeef9e63e99ff4fae2ccad5a4458d",
+      "bytes": 1149,
+      "mode": "leading-comments",
+      "source_byte_spans": [
+        {
+          "start_byte": 0,
+          "end_byte_exclusive": 1149
+        }
+      ]
+    },
+    {
+      "export": "freetype/headers/src/base/fthash.c.notice",
+      "component": "freetype",
+      "source_path": ".tools/engine-src/freetype/src/base/fthash.c",
+      "source_sha256": "73fca7e875ea7bfc7496dc9eb84abe9f16844ebd7589f0e4eafd9b1d1df137e3",
+      "export_sha256": "983ba1bba7f5454ea5303b511fcd147c96d793b9a0661b3234c56a4678c606ef",
+      "bytes": 1586,
+      "mode": "leading-comments",
+      "source_byte_spans": [
+        {
+          "start_byte": 0,
+          "end_byte_exclusive": 1586
+        }
+      ]
+    },
+    {
+      "export": "freetype/headers/src/gzip/zlib.h.notice",
+      "component": "freetype",
+      "source_path": ".tools/engine-src/freetype/src/gzip/zlib.h",
+      "source_sha256": "611f309346ae31781d4cf8f795f8c79092eee6c8a0c273c8ba81c6beeb0ecf92",
+      "export_sha256": "880cd475ca5815f2aa8775d153538ebf94740662d88431318b7e99667a095784",
+      "bytes": 1326,
+      "mode": "leading-comments",
+      "source_byte_spans": [
+        {
+          "start_byte": 0,
+          "end_byte_exclusive": 1326
+        }
+      ]
+    },
+    {
+      "export": "freetype/src/bdf/README",
+      "component": "freetype",
+      "source_path": ".tools/engine-src/freetype/src/bdf/README",
+      "source_sha256": "7984455e7e5a9faba3797c8bf095fbe10cc846316b7320aff8c58402e22b82fe",
+      "export_sha256": "7984455e7e5a9faba3797c8bf095fbe10cc846316b7320aff8c58402e22b82fe",
+      "bytes": 5972,
+      "mode": "full",
+      "source_byte_spans": []
+    },
+    {
+      "export": "freetype/src/gzip/README.freetype",
+      "component": "freetype",
+      "source_path": ".tools/engine-src/freetype/src/gzip/README.freetype",
+      "source_sha256": "91ff38d6b7b16f623e68f1711ba9fde78860a40cb89998f305add30c1d75d03c",
+      "export_sha256": "91ff38d6b7b16f623e68f1711ba9fde78860a40cb89998f305add30c1d75d03c",
+      "bytes": 792,
+      "mode": "full",
+      "source_byte_spans": []
+    },
+    {
+      "export": "freetype/src/pcf/README",
+      "component": "freetype",
+      "source_path": ".tools/engine-src/freetype/src/pcf/README",
+      "source_sha256": "18d9782898d9eac04476e2f744678137b2a889689ed3e923e052fc396a86f86b",
+      "export_sha256": "18d9782898d9eac04476e2f744678137b2a889689ed3e923e052fc396a86f86b",
+      "bytes": 3311,
+      "mode": "full",
+      "source_byte_spans": []
+    },
+    {
+      "export": "freetype/subprojects/dlg/LICENSE",
+      "component": "freetype",
+      "source_path": ".tools/engine-src/freetype/subprojects/dlg/LICENSE",
+      "source_sha256": "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566",
+      "export_sha256": "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566",
+      "bytes": 1338,
+      "mode": "full",
+      "source_byte_spans": []
+    },
+    {
+      "export": "fribidi/COPYING",
+      "component": "fribidi",
+      "source_path": ".tools/engine-src/fribidi/COPYING",
+      "source_sha256": "32434afcc8666ba060e111d715bfdb6c2d5dd8a35fa4d3ab8ad67d8f850d2f2b",
+      "export_sha256": "32434afcc8666ba060e111d715bfdb6c2d5dd8a35fa4d3ab8ad67d8f850d2f2b",
+      "bytes": 26440,
+      "mode": "full",
+      "source_byte_spans": []
+    },
+    {
+      "export": "fribidi/headers/lib/fribidi.c.notice",
+      "component": "fribidi",
+      "source_path": ".tools/engine-src/fribidi/lib/fribidi.c",
+      "source_sha256": "826707f6ddb46bd15b5d6799d01fb76c413b4b06fb48b8811ae151636cb638cd",
+      "export_sha256": "5f7fb9dadbef010f7c15b006e1b8ec60a3e3005a1eefeb2233bdc78d3b8f946d",
+      "bytes": 1144,
+      "mode": "leading-comments",
+      "source_byte_spans": [
+        {
+          "start_byte": 0,
+          "end_byte_exclusive": 1144
+        }
+      ]
+    },
+    {
+      "export": "harfbuzz/COPYING",
+      "component": "harfbuzz",
+      "source_path": ".tools/engine-src/harfbuzz/COPYING",
+      "source_sha256": "ba8f810f2455c2f08e2d56bb49b72f37fcf68f1f4fade38977cfd7372050ad64",
+      "export_sha256": "ba8f810f2455c2f08e2d56bb49b72f37fcf68f1f4fade38977cfd7372050ad64",
+      "bytes": 1971,
+      "mode": "full",
+      "source_byte_spans": []
+    },
+    {
+      "export": "harfbuzz/src/ms-use/COPYING",
+      "component": "harfbuzz",
+      "source_path": ".tools/engine-src/harfbuzz/src/ms-use/COPYING",
+      "source_sha256": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383",
+      "export_sha256": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383",
+      "bytes": 1141,
+      "mode": "full",
+      "source_byte_spans": []
+    },
+    {
+      "export": "libass/COPYING",
+      "component": "libass",
+      "source_path": ".tools/engine-src/libass/COPYING",
+      "source_sha256": "f7e30699d02798351e7f839e3d3bfeb29ce65e44efa7735c225464c4fd7dfe9c",
+      "export_sha256": "f7e30699d02798351e7f839e3d3bfeb29ce65e44efa7735c225464c4fd7dfe9c",
+      "bytes": 755,
+      "mode": "full",
+      "source_byte_spans": []
+    },
+    {
+      "export": "libcxx-charconv/LICENSE.TXT",
+      "component": "libcxx-charconv",
+      "source_path": ".tools/engine-src/libcxx-charconv/LICENSE.TXT",
+      "source_sha256": "539dd7aed86e8a4f12cbdd0e6c50c189c7d74847e4fecc64ce2c6ee3a01da38b",
+      "export_sha256": "539dd7aed86e8a4f12cbdd0e6c50c189c7d74847e4fecc64ce2c6ee3a01da38b",
+      "bytes": 16703,
+      "mode": "full",
+      "source_byte_spans": []
+    },
+    {
+      "export": "libcxx-charconv/headers/charconv.cpp.notice",
+      "component": "libcxx-charconv",
+      "source_path": ".tools/engine-src/libcxx-charconv/charconv.cpp",
+      "source_sha256": "f11141aeaabfbf945505e7cf34719015753be93295e9d58e0bc52772c9c66f17",
+      "export_sha256": "36b488b60550783ae7c54fde6639cfef0297cd232318e2fe7c73b257d8451891",
+      "bytes": 370,
+      "mode": "leading-comments",
+      "source_byte_spans": [
+        {
+          "start_byte": 0,
+          "end_byte_exclusive": 370
+        }
+      ]
+    },
+    {
+      "export": "libcxx-charconv/headers/include/ryu/common.h.notice",
+      "component": "libcxx-charconv",
+      "source_path": ".tools/engine-src/libcxx-charconv/include/ryu/common.h",
+      "source_sha256": "2da6fba68b22b90bae35b8e608be65f123b0363b0dbaa2f39c3e94033886fcbb",
+      "export_sha256": "2e911be3944510f762205a041a2723e031650b64822cc3f026a4ab0e19f01dca",
+      "bytes": 1959,
+      "mode": "leading-comments",
+      "source_byte_spans": [
+        {
+          "start_byte": 0,
+          "end_byte_exclusive": 1959
+        }
+      ]
+    },
+    {
+      "export": "libcxx-charconv/headers/include/ryu/d2fixed.h.notice",
+      "component": "libcxx-charconv",
+      "source_path": ".tools/engine-src/libcxx-charconv/include/ryu/d2fixed.h",
+      "source_sha256": "eb44884fccbbfc39e21d9744fae1edc7f2cd2f1a2c59dacf2ac81cf4d62f6a3f",
+      "export_sha256": "2e911be3944510f762205a041a2723e031650b64822cc3f026a4ab0e19f01dca",
+      "bytes": 1959,
+      "mode": "leading-comments",
+      "source_byte_spans": [
+        {
+          "start_byte": 0,
+          "end_byte_exclusive": 1959
+        }
+      ]
+    },
+    {
+      "export": "libcxx-charconv/headers/include/ryu/d2fixed_full_table.h.notice",
+      "component": "libcxx-charconv",
+      "source_path": ".tools/engine-src/libcxx-charconv/include/ryu/d2fixed_full_table.h",
+      "source_sha256": "b68007164e979c0cca68b19f52057065b412395d819c9900810e1729f1991726",
+      "export_sha256": "2e911be3944510f762205a041a2723e031650b64822cc3f026a4ab0e19f01dca",
+      "bytes": 1959,
+      "mode": "leading-comments",
+      "source_byte_spans": [
+        {
+          "start_byte": 0,
+          "end_byte_exclusive": 1959
+        }
+      ]
+    },
+    {
+      "export": "libcxx-charconv/headers/include/ryu/d2s.h.notice",
+      "component": "libcxx-charconv",
+      "source_path": ".tools/engine-src/libcxx-charconv/include/ryu/d2s.h",
+      "source_sha256": "46fad5fe88cd9a9986ed4a9c8bad0c302b4f3076cebd731bad14fa4a7714a566",
+      "export_sha256": "2e911be3944510f762205a041a2723e031650b64822cc3f026a4ab0e19f01dca",
+      "bytes": 1959,
+      "mode": "leading-comments",
+      "source_byte_spans": [
+        {
+          "start_byte": 0,
+          "end_byte_exclusive": 1959
+        }
+      ]
+    },
+    {
+      "export": "libcxx-charconv/headers/include/ryu/d2s_full_table.h.notice",
+      "component": "libcxx-charconv",
+      "source_path": ".tools/engine-src/libcxx-charconv/include/ryu/d2s_full_table.h",
+      "source_sha256": "50206d8a5d1d9f05f0041a79f450490e88251961dd8c0df93106cbf67f4fae96",
+      "export_sha256": "2e911be3944510f762205a041a2723e031650b64822cc3f026a4ab0e19f01dca",
+      "bytes": 1959,
+      "mode": "leading-comments",
+      "source_byte_spans": [
+        {
+          "start_byte": 0,
+          "end_byte_exclusive": 1959
+        }
+      ]
+    },
+    {
+      "export": "libcxx-charconv/headers/include/ryu/d2s_intrinsics.h.notice",
+      "component": "libcxx-charconv",
+      "source_path": ".tools/engine-src/libcxx-charconv/include/ryu/d2s_intrinsics.h",
+      "source_sha256": "5fdbfa56dfeb2fd5f445111bf6cb9cc5410e309220043fdc8c8f20450b27f3bb",
+      "export_sha256": "2e911be3944510f762205a041a2723e031650b64822cc3f026a4ab0e19f01dca",
+      "bytes": 1959,
+      "mode": "leading-comments",
+      "source_byte_spans": [
+        {
+          "start_byte": 0,
+          "end_byte_exclusive": 1959
+        }
+      ]
+    },
+    {
+      "export": "libcxx-charconv/headers/include/ryu/digit_table.h.notice",
+      "component": "libcxx-charconv",
+      "source_path": ".tools/engine-src/libcxx-charconv/include/ryu/digit_table.h",
+      "source_sha256": "b9e50c0b5506de9d104fbae85272bf9e3b1987df840d3ece5d566c5921e76ec2",
+      "export_sha256": "2e911be3944510f762205a041a2723e031650b64822cc3f026a4ab0e19f01dca",
+      "bytes": 1959,
+      "mode": "leading-comments",
+      "source_byte_spans": [
+        {
+          "start_byte": 0,
+          "end_byte_exclusive": 1959
+        }
+      ]
+    },
+    {
+      "export": "libcxx-charconv/headers/include/ryu/f2s.h.notice",
+      "component": "libcxx-charconv",
+      "source_path": ".tools/engine-src/libcxx-charconv/include/ryu/f2s.h",
+      "source_sha256": "0685f0962c4121afa0f99603484d73dfccbadc54348fe8919d87f6242107471b",
+      "export_sha256": "2e911be3944510f762205a041a2723e031650b64822cc3f026a4ab0e19f01dca",
+      "bytes": 1959,
+      "mode": "leading-comments",
+      "source_byte_spans": [
+        {
+          "start_byte": 0,
+          "end_byte_exclusive": 1959
+        }
+      ]
+    },
+    {
+      "export": "libcxx-charconv/headers/include/ryu/ryu.h.notice",
+      "component": "libcxx-charconv",
+      "source_path": ".tools/engine-src/libcxx-charconv/include/ryu/ryu.h",
+      "source_sha256": "f2ee014117048b62d243898821b75d37f65a59688d3c929734632a147f2dba6f",
+      "export_sha256": "4b166b2cf6faef129254c8cb7db3d20c239dba4b68c638c42019d9c3924a777d",
+      "bytes": 1974,
+      "mode": "leading-comments",
+      "source_byte_spans": [
+        {
+          "start_byte": 0,
+          "end_byte_exclusive": 1974
+        }
+      ]
+    },
+    {
+      "export": "libcxx-charconv/headers/include/to_chars_floating_point.h.notice",
+      "component": "libcxx-charconv",
+      "source_path": ".tools/engine-src/libcxx-charconv/include/to_chars_floating_point.h",
+      "source_sha256": "16b3b4882654a6f0ef6a450bd158eb32720b8586f1cbcaafa06e84765bbda601",
+      "export_sha256": "c1b321d6699e758aeb5101aa0d1dcfce6023c9eb65d73d94093e3edaf62f6d9f",
+      "bytes": 545,
+      "mode": "leading-comments",
+      "source_byte_spans": [
+        {
+          "start_byte": 0,
+          "end_byte_exclusive": 545
+        }
+      ]
+    },
+    {
+      "export": "libcxx-charconv/headers/ryu/d2fixed.cpp.notice",
+      "component": "libcxx-charconv",
+      "source_path": ".tools/engine-src/libcxx-charconv/ryu/d2fixed.cpp",
+      "source_sha256": "2cce59c494dd4ab78c80438a7a417f277cd5ab407a034ced39535b7a9b19b494",
+      "export_sha256": "da62fa9503ab2b5c6a45d33a850b68904a66f6ee1388abc045f51d1dc428b3c7",
+      "bytes": 2052,
+      "mode": "leading-comments",
+      "source_byte_spans": [
+        {
+          "start_byte": 0,
+          "end_byte_exclusive": 2052
+        }
+      ]
+    },
+    {
+      "export": "libcxx-charconv/headers/ryu/d2s.cpp.notice",
+      "component": "libcxx-charconv",
+      "source_path": ".tools/engine-src/libcxx-charconv/ryu/d2s.cpp",
+      "source_sha256": "a737615bd17c85c2679e4fcfb2aee24ed0b8521db50ad4f64e459d40179b141c",
+      "export_sha256": "da62fa9503ab2b5c6a45d33a850b68904a66f6ee1388abc045f51d1dc428b3c7",
+      "bytes": 2052,
+      "mode": "leading-comments",
+      "source_byte_spans": [
+        {
+          "start_byte": 0,
+          "end_byte_exclusive": 2052
+        }
+      ]
+    },
+    {
+      "export": "libcxx-charconv/headers/ryu/f2s.cpp.notice",
+      "component": "libcxx-charconv",
+      "source_path": ".tools/engine-src/libcxx-charconv/ryu/f2s.cpp",
+      "source_sha256": "427dc841a9bc603d1336d992d1275e33ad7b82c465f8bef2d69c96c6b944bca3",
+      "export_sha256": "da62fa9503ab2b5c6a45d33a850b68904a66f6ee1388abc045f51d1dc428b3c7",
+      "bytes": 2052,
+      "mode": "leading-comments",
+      "source_byte_spans": [
+        {
+          "start_byte": 0,
+          "end_byte_exclusive": 2052
+        }
+      ]
+    },
+    {
+      "export": "libplacebo/3rdparty/Vulkan-Headers/LICENSE.txt",
+      "component": "libplacebo",
+      "source_path": ".tools/engine-src/libplacebo/3rdparty/Vulkan-Headers/LICENSE.txt",
+      "source_sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "export_sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "bytes": 11358,
+      "mode": "full",
+      "source_byte_spans": []
+    },
+    {
+      "export": "libplacebo/3rdparty/fast_float/LICENSE-APACHE",
+      "component": "libplacebo",
+      "source_path": ".tools/engine-src/libplacebo/3rdparty/fast_float/LICENSE-APACHE",
+      "source_sha256": "097a889aa954d04e088b790b10a4014d6189561d0a6013935a73ce3d4ddaaf06",
+      "export_sha256": "097a889aa954d04e088b790b10a4014d6189561d0a6013935a73ce3d4ddaaf06",
+      "bytes": 10767,
+      "mode": "full",
+      "source_byte_spans": []
+    },
+    {
+      "export": "libplacebo/3rdparty/fast_float/LICENSE-BOOST",
+      "component": "libplacebo",
+      "source_path": ".tools/engine-src/libplacebo/3rdparty/fast_float/LICENSE-BOOST",
+      "source_sha256": "8d8291caf1cee26d23acf3eb67c9f9a2d58f1c681b16a4fbe8cbfb9e3c0b5a9b",
+      "export_sha256": "8d8291caf1cee26d23acf3eb67c9f9a2d58f1c681b16a4fbe8cbfb9e3c0b5a9b",
+      "bytes": 1337,
+      "mode": "full",
+      "source_byte_spans": []
+    },
+    {
+      "export": "libplacebo/3rdparty/fast_float/LICENSE-MIT",
+      "component": "libplacebo",
+      "source_path": ".tools/engine-src/libplacebo/3rdparty/fast_float/LICENSE-MIT",
+      "source_sha256": "e562f3f974ced7e69dd1db77b820b36bcf8f30377f1aa105723fba449c53c4e6",
+      "export_sha256": "e562f3f974ced7e69dd1db77b820b36bcf8f30377f1aa105723fba449c53c4e6",
+      "bytes": 1079,
+      "mode": "full",
+      "source_byte_spans": []
+    },
+    {
+      "export": "libplacebo/3rdparty/fast_float/README.md",
+      "component": "libplacebo",
+      "source_path": ".tools/engine-src/libplacebo/3rdparty/fast_float/README.md",
+      "source_sha256": "06226a350eecc8d37d8fd5ec0ca1bedca9025fc6a5cc2a4df65b4d6c86c9460f",
+      "export_sha256": "06226a350eecc8d37d8fd5ec0ca1bedca9025fc6a5cc2a4df65b4d6c86c9460f",
+      "bytes": 12751,
+      "mode": "full",
+      "source_byte_spans": []
+    },
+    {
+      "export": "libplacebo/3rdparty/glad/LICENSE",
+      "component": "libplacebo",
+      "source_path": ".tools/engine-src/libplacebo/3rdparty/glad/LICENSE",
+      "source_sha256": "cbb325cd4ac5bd06717ffa34a322b984f9d285e4c67c8ca1b7380d6ef08c2a77",
+      "export_sha256": "cbb325cd4ac5bd06717ffa34a322b984f9d285e4c67c8ca1b7380d6ef08c2a77",
+      "bytes": 3014,
+      "mode": "full",
+      "source_byte_spans": []
+    },
+    {
+      "export": "libplacebo/3rdparty/glad/README.md",
+      "component": "libplacebo",
+      "source_path": ".tools/engine-src/libplacebo/3rdparty/glad/README.md",
+      "source_sha256": "71f8ae7b59f8440dc77da1d6d62488fe26e52aaac87f48bd513b2daaebcd6c99",
+      "export_sha256": "71f8ae7b59f8440dc77da1d6d62488fe26e52aaac87f48bd513b2daaebcd6c99",
+      "bytes": 2215,
+      "mode": "full",
+      "source_byte_spans": []
+    },
+    {
+      "export": "libplacebo/3rdparty/jinja/LICENSE.rst",
+      "component": "libplacebo",
+      "source_path": ".tools/engine-src/libplacebo/3rdparty/jinja/LICENSE.rst",
+      "source_sha256": "3b49dcee4105eb37bac10faf1be260408fe85d252b8e9df2e0979fc1e094437b",
+      "export_sha256": "3b49dcee4105eb37bac10faf1be260408fe85d252b8e9df2e0979fc1e094437b",
+      "bytes": 1475,
+      "mode": "full",
+      "source_byte_spans": []
+    },
+    {
+      "export": "libplacebo/3rdparty/markupsafe/LICENSE.rst",
+      "component": "libplacebo",
+      "source_path": ".tools/engine-src/libplacebo/3rdparty/markupsafe/LICENSE.rst",
+      "source_sha256": "489a8e1108509ed98a37bb983e11e0f7e1d31f0bd8f99a79c8448e7ff37d07ea",
+      "export_sha256": "489a8e1108509ed98a37bb983e11e0f7e1d31f0bd8f99a79c8448e7ff37d07ea",
+      "bytes": 1475,
+      "mode": "full",
+      "source_byte_spans": []
+    },
+    {
+      "export": "libplacebo/LICENSE",
+      "component": "libplacebo",
+      "source_path": ".tools/engine-src/libplacebo/LICENSE",
+      "source_sha256": "b3aa400aca6d2ba1f0bd03bd98d03d1fe7489a3bbb26969d72016360af8a5c9d",
+      "export_sha256": "b3aa400aca6d2ba1f0bd03bd98d03d1fe7489a3bbb26969d72016360af8a5c9d",
+      "bytes": 24478,
+      "mode": "full",
+      "source_byte_spans": []
+    },
+    {
+      "export": "libplacebo/generated/arm64-v8a/egl.h.notice",
+      "component": "libplacebo",
+      "source_path": "work/engine/build/arm64-v8a/libplacebo/src/opengl/include/glad/egl.h",
+      "source_sha256": "950df69256854a044025bd2d021357b34511f40db8dd0b23ff2da2b6622148b3",
+      "export_sha256": "2cdc29855f77fe9268dff15c04c32ae8ede62845a80e556512c124ee1cdc0e44",
+      "bytes": 2241,
+      "mode": "legal-comments",
+      "source_byte_spans": [
+        {
+          "start_byte": 0,
+          "end_byte_exclusive": 929
+        },
+        {
+          "start_byte": 12201,
+          "end_byte_exclusive": 13347
+        },
+        {
+          "start_byte": 23352,
+          "end_byte_exclusive": 23442
+        },
+        {
+          "start_byte": 44662,
+          "end_byte_exclusive": 44731
+        }
+      ]
+    },
+    {
+      "export": "libplacebo/generated/arm64-v8a/gl.h.notice",
+      "component": "libplacebo",
+      "source_path": "work/engine/build/arm64-v8a/libplacebo/src/opengl/include/glad/gl.h",
+      "source_sha256": "8d46c32b601aa68b59e8df17feed70b0672207fe951870e6df8569eb21a9fef0",
+      "export_sha256": "5ef014866677fe8ee442f44517067487528f3a48155f1368ea0afb81cb769497",
+      "bytes": 3243,
+      "mode": "legal-comments",
+      "source_byte_spans": [
+        {
+          "start_byte": 0,
+          "end_byte_exclusive": 2023
+        },
+        {
+          "start_byte": 66335,
+          "end_byte_exclusive": 67481
+        },
+        {
+          "start_byte": 196523,
+          "end_byte_exclusive": 196592
+        }
+      ]
+    },
+    {
+      "export": "libplacebo/generated/armeabi-v7a/egl.h.notice",
+      "component": "libplacebo",
+      "source_path": "work/engine/build/armeabi-v7a/libplacebo/src/opengl/include/glad/egl.h",
+      "source_sha256": "950df69256854a044025bd2d021357b34511f40db8dd0b23ff2da2b6622148b3",
+      "export_sha256": "2cdc29855f77fe9268dff15c04c32ae8ede62845a80e556512c124ee1cdc0e44",
+      "bytes": 2241,
+      "mode": "legal-comments",
+      "source_byte_spans": [
+        {
+          "start_byte": 0,
+          "end_byte_exclusive": 929
+        },
+        {
+          "start_byte": 12201,
+          "end_byte_exclusive": 13347
+        },
+        {
+          "start_byte": 23352,
+          "end_byte_exclusive": 23442
+        },
+        {
+          "start_byte": 44662,
+          "end_byte_exclusive": 44731
+        }
+      ]
+    },
+    {
+      "export": "libplacebo/generated/armeabi-v7a/gl.h.notice",
+      "component": "libplacebo",
+      "source_path": "work/engine/build/armeabi-v7a/libplacebo/src/opengl/include/glad/gl.h",
+      "source_sha256": "8d46c32b601aa68b59e8df17feed70b0672207fe951870e6df8569eb21a9fef0",
+      "export_sha256": "5ef014866677fe8ee442f44517067487528f3a48155f1368ea0afb81cb769497",
+      "bytes": 3243,
+      "mode": "legal-comments",
+      "source_byte_spans": [
+        {
+          "start_byte": 0,
+          "end_byte_exclusive": 2023
+        },
+        {
+          "start_byte": 66335,
+          "end_byte_exclusive": 67481
+        },
+        {
+          "start_byte": 196523,
+          "end_byte_exclusive": 196592
+        }
+      ]
+    },
+    {
+      "export": "libunibreak/LICENCE",
+      "component": "libunibreak",
+      "source_path": ".tools/engine-src/libunibreak/LICENCE",
+      "source_sha256": "0c57e2ec42ece17791a75d2f9b2f8e0663181be008667a507f765b3ef22522db",
+      "export_sha256": "0c57e2ec42ece17791a75d2f9b2f8e0663181be008667a507f765b3ef22522db",
+      "bytes": 1045,
+      "mode": "full",
+      "source_byte_spans": []
+    },
+    {
+      "export": "mbedtls/LICENSE",
+      "component": "mbedtls",
+      "source_path": ".tools/engine-src/mbedtls/LICENSE",
+      "source_sha256": "9b405ef4c89342f5eae1dd828882f931747f71001cfba7d114801039b52ad09b",
+      "export_sha256": "9b405ef4c89342f5eae1dd828882f931747f71001cfba7d114801039b52ad09b",
+      "bytes": 29852,
+      "mode": "full",
+      "source_byte_spans": []
+    },
+    {
+      "export": "mbedtls/headers/3rdparty/everest/library/everest.c.notice",
+      "component": "mbedtls",
+      "source_path": ".tools/engine-src/mbedtls/3rdparty/everest/library/everest.c",
+      "source_sha256": "2d7f6fccc2e11f3eafea2e606f23ef57d55fcc83f346b8b178a4cdc0d3036bd7",
+      "export_sha256": "2e4866a28f9bd85c760f81a7c311d4e49e1f07f3d88b6f5807666b08f9976101",
+      "bytes": 774,
+      "mode": "leading-comments",
+      "source_byte_spans": [
+        {
+          "start_byte": 0,
+          "end_byte_exclusive": 774
+        }
+      ]
+    },
+    {
+      "export": "mbedtls/headers/3rdparty/everest/library/legacy/Hacl_Curve25519.c.notice",
+      "component": "mbedtls",
+      "source_path": ".tools/engine-src/mbedtls/3rdparty/everest/library/legacy/Hacl_Curve25519.c",
+      "source_sha256": "fd769ba72bed1ca61a4e286d7ef1751931fda5707881df514335f97ccafb5984",
+      "export_sha256": "e3cd68a1f6a3f39f423a3b4a22a127a6efcf0d7e9851d662952a751c55c3859e",
+      "bytes": 857,
+      "mode": "leading-comments",
+      "source_byte_spans": [
+        {
+          "start_byte": 0,
+          "end_byte_exclusive": 857
+        }
+      ]
+    },
+    {
+      "export": "mbedtls/headers/3rdparty/p256-m/p256-m/p256-m.c.notice",
+      "component": "mbedtls",
+      "source_path": ".tools/engine-src/mbedtls/3rdparty/p256-m/p256-m/p256-m.c",
+      "source_sha256": "f546b6e993e268dd2fa464c68b740f708498d480c1f74aa1bbda518d1f7bb770",
+      "export_sha256": "5e310d8c09cfca36e08ed88e7cab73a1f10b9a035aa93caf8e4b902e28f985e8",
+      "bytes": 197,
+      "mode": "leading-comments",
+      "source_byte_spans": [
+        {
+          "start_byte": 0,
+          "end_byte_exclusive": 197
+        }
+      ]
+    },
+    {
+      "export": "mpv/Copyright",
+      "component": "mpv",
+      "source_path": ".tools/mpv-spike/Copyright",
+      "source_sha256": "ca8f78358716ff15098bf681e07d508007e4e5f1bbcbefc5d859bef55559d00d",
+      "export_sha256": "ca8f78358716ff15098bf681e07d508007e4e5f1bbcbefc5d859bef55559d00d",
+      "bytes": 3740,
+      "mode": "full",
+      "source_byte_spans": []
+    },
+    {
+      "export": "mpv/LICENSE.GPL",
+      "component": "mpv",
+      "source_path": ".tools/mpv-spike/LICENSE.GPL",
+      "source_sha256": "8177f97513213526df2cf6184d8ff986c675afb514d4e68a404010521b880643",
+      "export_sha256": "8177f97513213526df2cf6184d8ff986c675afb514d4e68a404010521b880643",
+      "bytes": 18092,
+      "mode": "full",
+      "source_byte_spans": []
+    },
+    {
+      "export": "mpv/LICENSE.LGPL",
+      "component": "mpv",
+      "source_path": ".tools/mpv-spike/LICENSE.LGPL",
+      "source_sha256": "dc626520dcd53a22f727af3ee42c770e56c97a64fe3adb063799d8ab032fe551",
+      "export_sha256": "dc626520dcd53a22f727af3ee42c770e56c97a64fe3adb063799d8ab032fe551",
+      "bytes": 26530,
+      "mode": "full",
+      "source_byte_spans": []
+    },
+    {
+      "export": "ndk-headers/NOTICE.toolchain",
+      "component": "ndk-headers",
+      "source_path": ".tools/ndk/android-ndk-r27c/NOTICE.toolchain",
+      "source_sha256": "cbe3237be53c0a819f8df6aac5358fdee848eee3b6571b4e2ca20767ebd7465e",
+      "export_sha256": "cbe3237be53c0a819f8df6aac5358fdee848eee3b6571b4e2ca20767ebd7465e",
+      "bytes": 806124,
+      "mode": "full",
+      "source_byte_spans": []
+    },
+    {
+      "export": "ndk-headers/sysroot-NOTICE",
+      "component": "ndk-headers",
+      "source_path": ".tools/ndk/android-ndk-r27c/toolchains/llvm/prebuilt/linux-x86_64/sysroot/NOTICE",
+      "source_sha256": "d5f5557f82bc42ce657d0513ba9a7d0c55e64eb99d4998994d92f2b5c2b1fb3c",
+      "export_sha256": "d5f5557f82bc42ce657d0513ba9a7d0c55e64eb99d4998994d92f2b5c2b1fb3c",
+      "bytes": 501406,
+      "mode": "full",
+      "source_byte_spans": []
+    },
+    {
+      "export": "rubik/OFL.txt",
+      "component": "rubik",
+      "source_path": "tools/fonts/OFL.txt",
+      "source_sha256": "472cbe7c25441df63e9c7864b43eb3c0f4b3df950c66a76224e6cfe1eae843fb",
+      "export_sha256": "472cbe7c25441df63e9c7864b43eb3c0f4b3df950c66a76224e6cfe1eae843fb",
+      "bytes": 4384,
+      "mode": "full",
+      "source_byte_spans": []
+    }
+  ]
+}

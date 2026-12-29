@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "authored_fixture_text": {
+    "license": "CC0-1.0",
+    "license_file": "CC0-1.0.txt",
+    "license_sha256": "a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499",
+    "documents": ["legacy-overlap.ssa", "styled-overlap.ass"],
+    "statement": "Independently authored for mpvTV input/oracle validation. The text is dedicated to CC0-1.0."
+  },
+  "fonts": [
+    {
+      "family": "Rubik",
+      "file": "fonts/Rubik-Regular.ttf",
+      "bytes": 124772,
+      "sha256": "ce749e247f01211cdd9dbb5c86436ba17dbe973996051c849405921907138e09",
+      "license": "OFL-1.1",
+      "license_file": "fonts/OFL.txt",
+      "license_sha256": "472cbe7c25441df63e9c7864b43eb3c0f4b3df950c66a76224e6cfe1eae843fb",
+      "copyright": "Copyright 2015 The Rubik Project Authors (https://github.com/googlefonts/rubik)",
+      "upstream": {
+        "repository": "google/fonts",
+        "commit": "096e136d61e4e0cf9aff11d38eb2cc73c07381b1",
+        "source_file": "Rubik[wght].ttf",
+        "source_sha256": "7243c68abd1b9aee3c4a8143bfd119d72e44fb2eb7d64feef21e86f19f00fc39",
+        "url": "https://raw.githubusercontent.com/google/fonts/096e136d61e4e0cf9aff11d38eb2cc73c07381b1/ofl/rubik/Rubik%5Bwght%5D.ttf"
+      },
+      "derivation": {
+        "tool": "fonttools==4.60.1",
+        "weight": 400,
+        "recipe": "scripts/fonts/derive-rubik.py --output <temporary-output>",
+        "description": "Public pinned variable source instantiated as a static Regular font."
+      }
+    }
+  ]
+}

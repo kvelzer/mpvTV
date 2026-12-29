@@ -1,0 +1,915 @@
+{
+  "schema_version": 1,
+  "interval_semantics": "half-open: start_ms <= sample_ms < end_ms; active events retain file declaration order",
+  "documents": {
+    "styled-overlap.ass": {
+      "sha256": "b7d05e0d4d256012b4e16985113b6e5bd9820fcf09d8133adde3f7b373131961",
+      "format": "ASS",
+      "script_info": {
+        "Title": "mpvTV authored ASS timing and declaration fixture",
+        "ScriptType": "v4.00+",
+        "WrapStyle": "2",
+        "ScaledBorderAndShadow": "yes",
+        "PlayResX": "640",
+        "PlayResY": "360"
+      },
+      "style_section": "V4+ Styles",
+      "style_fields": [
+        "Name",
+        "Fontname",
+        "Fontsize",
+        "PrimaryColour",
+        "SecondaryColour",
+        "OutlineColour",
+        "BackColour",
+        "Bold",
+        "Italic",
+        "Underline",
+        "StrikeOut",
+        "ScaleX",
+        "ScaleY",
+        "Spacing",
+        "Angle",
+        "BorderStyle",
+        "Outline",
+        "Shadow",
+        "Alignment",
+        "MarginL",
+        "MarginR",
+        "MarginV",
+        "Encoding"
+      ],
+      "styles": {
+        "Primary": {
+          "Name": "Primary",
+          "Fontname": "Rubik",
+          "Fontsize": "24",
+          "PrimaryColour": "&H00FFFFFF",
+          "SecondaryColour": "&H000000FF",
+          "OutlineColour": "&H00101010",
+          "BackColour": "&H80000000",
+          "Bold": "0",
+          "Italic": "0",
+          "Underline": "0",
+          "StrikeOut": "0",
+          "ScaleX": "100",
+          "ScaleY": "100",
+          "Spacing": "0",
+          "Angle": "0",
+          "BorderStyle": "1",
+          "Outline": "2",
+          "Shadow": "0",
+          "Alignment": "2",
+          "MarginL": "20",
+          "MarginR": "20",
+          "MarginV": "24",
+          "Encoding": "1"
+        },
+        "Accent": {
+          "Name": "Accent",
+          "Fontname": "Rubik",
+          "Fontsize": "28",
+          "PrimaryColour": "&H0000FFFF",
+          "SecondaryColour": "&H000000FF",
+          "OutlineColour": "&H00000000",
+          "BackColour": "&H80000000",
+          "Bold": "-1",
+          "Italic": "-1",
+          "Underline": "0",
+          "StrikeOut": "0",
+          "ScaleX": "100",
+          "ScaleY": "100",
+          "Spacing": "1.5",
+          "Angle": "0",
+          "BorderStyle": "1",
+          "Outline": "3",
+          "Shadow": "1",
+          "Alignment": "7",
+          "MarginL": "30",
+          "MarginR": "30",
+          "MarginV": "40",
+          "Encoding": "1"
+        }
+      },
+      "event_fields": [
+        "Layer",
+        "Start",
+        "End",
+        "Style",
+        "Name",
+        "MarginL",
+        "MarginR",
+        "MarginV",
+        "Effect",
+        "Text"
+      ],
+      "events": [
+        {
+          "id": "ass-base",
+          "fields": {
+            "Layer": "0",
+            "Start": "0:00:01.00",
+            "End": "0:00:04.00",
+            "Style": "Primary",
+            "Name": "base",
+            "MarginL": "0",
+            "MarginR": "0",
+            "MarginV": "0",
+            "Effect": "",
+            "Text": "BASE one"
+          },
+          "start_ms": 1000,
+          "end_ms": 4000,
+          "plain_text": "BASE one",
+          "override_tags": []
+        },
+        {
+          "id": "ass-overlap",
+          "fields": {
+            "Layer": "1",
+            "Start": "0:00:02.00",
+            "End": "0:00:03.00",
+            "Style": "Accent",
+            "Name": "overlap",
+            "MarginL": "0",
+            "MarginR": "0",
+            "MarginV": "0",
+            "Effect": "",
+            "Text": "{\\an8\\pos(320,40)\\c&H0000FF&}OVER two"
+          },
+          "start_ms": 2000,
+          "end_ms": 3000,
+          "plain_text": "OVER two",
+          "override_tags": [
+            {
+              "block": 0,
+              "name": "an",
+              "argument": "8"
+            },
+            {
+              "block": 0,
+              "name": "pos",
+              "argument": "(320,40)"
+            },
+            {
+              "block": 0,
+              "name": "c",
+              "argument": "&H0000FF&"
+            }
+          ]
+        },
+        {
+          "id": "ass-override",
+          "fields": {
+            "Layer": "0",
+            "Start": "0:00:05.00",
+            "End": "0:00:07.00",
+            "Style": "Primary",
+            "Name": "override",
+            "MarginL": "10",
+            "MarginR": "20",
+            "MarginV": "30",
+            "Effect": "",
+            "Text": "{\\an7\\pos(80,90)\\fnRubik\\fs32\\b1\\i1\\u1\\s1\\fsp2\\fscx120\\fscy80\\frz15\\bord4\\shad2\\1c&H00FF00&\\3c&H000000FF&}OVERRIDE"
+          },
+          "start_ms": 5000,
+          "end_ms": 7000,
+          "plain_text": "OVERRIDE",
+          "override_tags": [
+            {
+              "block": 0,
+              "name": "an",
+              "argument": "7"
+            },
+            {
+              "block": 0,
+              "name": "pos",
+              "argument": "(80,90)"
+            },
+            {
+              "block": 0,
+              "name": "fn",
+              "argument": "Rubik"
+            },
+            {
+              "block": 0,
+              "name": "fs",
+              "argument": "32"
+            },
+            {
+              "block": 0,
+              "name": "b",
+              "argument": "1"
+            },
+            {
+              "block": 0,
+              "name": "i",
+              "argument": "1"
+            },
+            {
+              "block": 0,
+              "name": "u",
+              "argument": "1"
+            },
+            {
+              "block": 0,
+              "name": "s",
+              "argument": "1"
+            },
+            {
+              "block": 0,
+              "name": "fsp",
+              "argument": "2"
+            },
+            {
+              "block": 0,
+              "name": "fscx",
+              "argument": "120"
+            },
+            {
+              "block": 0,
+              "name": "fscy",
+              "argument": "80"
+            },
+            {
+              "block": 0,
+              "name": "frz",
+              "argument": "15"
+            },
+            {
+              "block": 0,
+              "name": "bord",
+              "argument": "4"
+            },
+            {
+              "block": 0,
+              "name": "shad",
+              "argument": "2"
+            },
+            {
+              "block": 0,
+              "name": "1c",
+              "argument": "&H00FF00&"
+            },
+            {
+              "block": 0,
+              "name": "3c",
+              "argument": "&H000000FF&"
+            }
+          ]
+        },
+        {
+          "id": "ass-karaoke",
+          "fields": {
+            "Layer": "0",
+            "Start": "0:00:08.00",
+            "End": "0:00:11.00",
+            "Style": "Primary",
+            "Name": "karaoke",
+            "MarginL": "0",
+            "MarginR": "0",
+            "MarginV": "0",
+            "Effect": "",
+            "Text": "{\\k50}KA {\\kf75}RA {\\K25}O {\\ko100}KE"
+          },
+          "start_ms": 8000,
+          "end_ms": 11000,
+          "plain_text": "KA RA O KE",
+          "override_tags": [
+            {
+              "block": 0,
+              "name": "k",
+              "argument": "50"
+            },
+            {
+              "block": 1,
+              "name": "kf",
+              "argument": "75"
+            },
+            {
+              "block": 2,
+              "name": "K",
+              "argument": "25"
+            },
+            {
+              "block": 3,
+              "name": "ko",
+              "argument": "100"
+            }
+          ]
+        },
+        {
+          "id": "ass-transform",
+          "fields": {
+            "Layer": "0",
+            "Start": "0:00:12.00",
+            "End": "0:00:16.00",
+            "Style": "Accent",
+            "Name": "transform",
+            "MarginL": "0",
+            "MarginR": "0",
+            "MarginV": "0",
+            "Effect": "",
+            "Text": "{\\an7\\pos(40,300)\\t(0,2000,1.5,\\fs48\\b1\\fscx150\\fscy150\\c&H00FF00&)}TRANSFORM"
+          },
+          "start_ms": 12000,
+          "end_ms": 16000,
+          "plain_text": "TRANSFORM",
+          "override_tags": [
+            {
+              "block": 0,
+              "name": "an",
+              "argument": "7"
+            },
+            {
+              "block": 0,
+              "name": "pos",
+              "argument": "(40,300)"
+            },
+            {
+              "block": 0,
+              "name": "t",
+              "argument": "0,2000,1.5,\\fs48\\b1\\fscx150\\fscy150\\c&H00FF00&"
+            }
+          ]
+        },
+        {
+          "id": "ass-move",
+          "fields": {
+            "Layer": "0",
+            "Start": "0:00:17.00",
+            "End": "0:00:20.00",
+            "Style": "Primary",
+            "Name": "move",
+            "MarginL": "0",
+            "MarginR": "0",
+            "MarginV": "0",
+            "Effect": "",
+            "Text": "{\\move(40,300,240,300,250,1750)\\fad(250,500)}MOVE FADE"
+          },
+          "start_ms": 17000,
+          "end_ms": 20000,
+          "plain_text": "MOVE FADE",
+          "override_tags": [
+            {
+              "block": 0,
+              "name": "move",
+              "argument": "(40,300,240,300,250,1750)"
+            },
+            {
+              "block": 0,
+              "name": "fad",
+              "argument": "(250,500)"
+            }
+          ]
+        }
+      ],
+      "timing_samples": [
+        {
+          "at_ms": 0,
+          "active": []
+        },
+        {
+          "at_ms": 999,
+          "active": []
+        },
+        {
+          "at_ms": 1000,
+          "active": [
+            "ass-base"
+          ]
+        },
+        {
+          "at_ms": 1999,
+          "active": [
+            "ass-base"
+          ]
+        },
+        {
+          "at_ms": 2000,
+          "active": [
+            "ass-base",
+            "ass-overlap"
+          ]
+        },
+        {
+          "at_ms": 2500,
+          "active": [
+            "ass-base",
+            "ass-overlap"
+          ]
+        },
+        {
+          "at_ms": 2999,
+          "active": [
+            "ass-base",
+            "ass-overlap"
+          ]
+        },
+        {
+          "at_ms": 3000,
+          "active": [
+            "ass-base"
+          ]
+        },
+        {
+          "at_ms": 3999,
+          "active": [
+            "ass-base"
+          ]
+        },
+        {
+          "at_ms": 4000,
+          "active": []
+        },
+        {
+          "at_ms": 4999,
+          "active": []
+        },
+        {
+          "at_ms": 5000,
+          "active": [
+            "ass-override"
+          ]
+        },
+        {
+          "at_ms": 6999,
+          "active": [
+            "ass-override"
+          ]
+        },
+        {
+          "at_ms": 7000,
+          "active": []
+        },
+        {
+          "at_ms": 7999,
+          "active": []
+        },
+        {
+          "at_ms": 8000,
+          "active": [
+            "ass-karaoke"
+          ]
+        },
+        {
+          "at_ms": 10999,
+          "active": [
+            "ass-karaoke"
+          ]
+        },
+        {
+          "at_ms": 11000,
+          "active": []
+        },
+        {
+          "at_ms": 12000,
+          "active": [
+            "ass-transform"
+          ]
+        },
+        {
+          "at_ms": 15999,
+          "active": [
+            "ass-transform"
+          ]
+        },
+        {
+          "at_ms": 16000,
+          "active": []
+        },
+        {
+          "at_ms": 17000,
+          "active": [
+            "ass-move"
+          ]
+        },
+        {
+          "at_ms": 19999,
+          "active": [
+            "ass-move"
+          ]
+        },
+        {
+          "at_ms": 20000,
+          "active": []
+        }
+      ],
+      "karaoke": [
+        {
+          "event_id": "ass-karaoke",
+          "tag": "k",
+          "duration_cs": 50,
+          "text": "KA ",
+          "start_ms": 8000,
+          "end_ms": 8500
+        },
+        {
+          "event_id": "ass-karaoke",
+          "tag": "kf",
+          "duration_cs": 75,
+          "text": "RA ",
+          "start_ms": 8500,
+          "end_ms": 9250
+        },
+        {
+          "event_id": "ass-karaoke",
+          "tag": "K",
+          "duration_cs": 25,
+          "text": "O ",
+          "start_ms": 9250,
+          "end_ms": 9500
+        },
+        {
+          "event_id": "ass-karaoke",
+          "tag": "ko",
+          "duration_cs": 100,
+          "text": "KE",
+          "start_ms": 9500,
+          "end_ms": 10500
+        }
+      ],
+      "transforms": [
+        {
+          "event_id": "ass-transform",
+          "start_offset_ms": 0,
+          "end_offset_ms": 2000,
+          "acceleration": "1.5",
+          "start_ms": 12000,
+          "end_ms": 14000,
+          "target_tags": [
+            [
+              "fs",
+              "48"
+            ],
+            [
+              "b",
+              "1"
+            ],
+            [
+              "fscx",
+              "150"
+            ],
+            [
+              "fscy",
+              "150"
+            ],
+            [
+              "c",
+              "&H00FF00&"
+            ]
+          ]
+        }
+      ],
+      "required_override_tags": [
+        "1c",
+        "3c",
+        "K",
+        "an",
+        "b",
+        "bord",
+        "c",
+        "fad",
+        "fn",
+        "frz",
+        "fs",
+        "fscx",
+        "fscy",
+        "fsp",
+        "i",
+        "k",
+        "kf",
+        "ko",
+        "move",
+        "pos",
+        "s",
+        "shad",
+        "t",
+        "u"
+      ]
+    },
+    "legacy-overlap.ssa": {
+      "sha256": "78e815c92fa39b3c7713bd05cd712acab821854ce936e57bfa3c43d85e2ca2ed",
+      "format": "SSA",
+      "script_info": {
+        "Title": "mpvTV authored SSA timing and declaration fixture",
+        "ScriptType": "v4.00",
+        "Collisions": "Normal",
+        "PlayResX": "640",
+        "PlayResY": "360",
+        "Timer": "100.0000"
+      },
+      "style_section": "V4 Styles",
+      "style_fields": [
+        "Name",
+        "Fontname",
+        "Fontsize",
+        "PrimaryColour",
+        "SecondaryColour",
+        "TertiaryColour",
+        "BackColour",
+        "Bold",
+        "Italic",
+        "BorderStyle",
+        "Outline",
+        "Shadow",
+        "Alignment",
+        "MarginL",
+        "MarginR",
+        "MarginV",
+        "AlphaLevel",
+        "Encoding"
+      ],
+      "styles": {
+        "Legacy": {
+          "Name": "Legacy",
+          "Fontname": "Rubik",
+          "Fontsize": "26",
+          "PrimaryColour": "16777215",
+          "SecondaryColour": "255",
+          "TertiaryColour": "0",
+          "BackColour": "0",
+          "Bold": "0",
+          "Italic": "0",
+          "BorderStyle": "1",
+          "Outline": "2",
+          "Shadow": "0",
+          "Alignment": "2",
+          "MarginL": "20",
+          "MarginR": "20",
+          "MarginV": "24",
+          "AlphaLevel": "0",
+          "Encoding": "1"
+        }
+      },
+      "event_fields": [
+        "Marked",
+        "Start",
+        "End",
+        "Style",
+        "Name",
+        "MarginL",
+        "MarginR",
+        "MarginV",
+        "Effect",
+        "Text"
+      ],
+      "events": [
+        {
+          "id": "ssa-base",
+          "fields": {
+            "Marked": "Marked=0",
+            "Start": "0:00:01.00",
+            "End": "0:00:04.00",
+            "Style": "Legacy",
+            "Name": "base",
+            "MarginL": "0",
+            "MarginR": "0",
+            "MarginV": "0",
+            "Effect": "",
+            "Text": "LEGACY one"
+          },
+          "start_ms": 1000,
+          "end_ms": 4000,
+          "plain_text": "LEGACY one",
+          "override_tags": []
+        },
+        {
+          "id": "ssa-overlap",
+          "fields": {
+            "Marked": "Marked=0",
+            "Start": "0:00:02.00",
+            "End": "0:00:03.00",
+            "Style": "Legacy",
+            "Name": "overlap",
+            "MarginL": "0",
+            "MarginR": "0",
+            "MarginV": "0",
+            "Effect": "",
+            "Text": "{\\an8\\pos(320,40)\\b-1}SSA OVER"
+          },
+          "start_ms": 2000,
+          "end_ms": 3000,
+          "plain_text": "SSA OVER",
+          "override_tags": [
+            {
+              "block": 0,
+              "name": "an",
+              "argument": "8"
+            },
+            {
+              "block": 0,
+              "name": "pos",
+              "argument": "(320,40)"
+            },
+            {
+              "block": 0,
+              "name": "b",
+              "argument": "-1"
+            }
+          ]
+        },
+        {
+          "id": "ssa-karaoke",
+          "fields": {
+            "Marked": "Marked=0",
+            "Start": "0:00:05.00",
+            "End": "0:00:08.00",
+            "Style": "Legacy",
+            "Name": "karaoke",
+            "MarginL": "0",
+            "MarginR": "0",
+            "MarginV": "0",
+            "Effect": "",
+            "Text": "{\\k100}SSA {\\kf50}TIME"
+          },
+          "start_ms": 5000,
+          "end_ms": 8000,
+          "plain_text": "SSA TIME",
+          "override_tags": [
+            {
+              "block": 0,
+              "name": "k",
+              "argument": "100"
+            },
+            {
+              "block": 1,
+              "name": "kf",
+              "argument": "50"
+            }
+          ]
+        },
+        {
+          "id": "ssa-transform",
+          "fields": {
+            "Marked": "Marked=0",
+            "Start": "0:00:09.00",
+            "End": "0:00:12.00",
+            "Style": "Legacy",
+            "Name": "transform",
+            "MarginL": "0",
+            "MarginR": "0",
+            "MarginV": "0",
+            "Effect": "",
+            "Text": "{\\pos(60,60)\\t(0,1500,\\fs36\\i-1)}LEGACY TRANSFORM"
+          },
+          "start_ms": 9000,
+          "end_ms": 12000,
+          "plain_text": "LEGACY TRANSFORM",
+          "override_tags": [
+            {
+              "block": 0,
+              "name": "pos",
+              "argument": "(60,60)"
+            },
+            {
+              "block": 0,
+              "name": "t",
+              "argument": "0,1500,\\fs36\\i-1"
+            }
+          ]
+        }
+      ],
+      "timing_samples": [
+        {
+          "at_ms": 0,
+          "active": []
+        },
+        {
+          "at_ms": 999,
+          "active": []
+        },
+        {
+          "at_ms": 1000,
+          "active": [
+            "ssa-base"
+          ]
+        },
+        {
+          "at_ms": 1999,
+          "active": [
+            "ssa-base"
+          ]
+        },
+        {
+          "at_ms": 2000,
+          "active": [
+            "ssa-base",
+            "ssa-overlap"
+          ]
+        },
+        {
+          "at_ms": 2999,
+          "active": [
+            "ssa-base",
+            "ssa-overlap"
+          ]
+        },
+        {
+          "at_ms": 3000,
+          "active": [
+            "ssa-base"
+          ]
+        },
+        {
+          "at_ms": 3999,
+          "active": [
+            "ssa-base"
+          ]
+        },
+        {
+          "at_ms": 4000,
+          "active": []
+        },
+        {
+          "at_ms": 4999,
+          "active": []
+        },
+        {
+          "at_ms": 5000,
+          "active": [
+            "ssa-karaoke"
+          ]
+        },
+        {
+          "at_ms": 7999,
+          "active": [
+            "ssa-karaoke"
+          ]
+        },
+        {
+          "at_ms": 8000,
+          "active": []
+        },
+        {
+          "at_ms": 8999,
+          "active": []
+        },
+        {
+          "at_ms": 9000,
+          "active": [
+            "ssa-transform"
+          ]
+        },
+        {
+          "at_ms": 11999,
+          "active": [
+            "ssa-transform"
+          ]
+        },
+        {
+          "at_ms": 12000,
+          "active": []
+        }
+      ],
+      "karaoke": [
+        {
+          "event_id": "ssa-karaoke",
+          "tag": "k",
+          "duration_cs": 100,
+          "text": "SSA ",
+          "start_ms": 5000,
+          "end_ms": 6000
+        },
+        {
+          "event_id": "ssa-karaoke",
+          "tag": "kf",
+          "duration_cs": 50,
+          "text": "TIME",
+          "start_ms": 6000,
+          "end_ms": 6500
+        }
+      ],
+      "transforms": [
+        {
+          "event_id": "ssa-transform",
+          "start_offset_ms": 0,
+          "end_offset_ms": 1500,
+          "acceleration": "1",
+          "start_ms": 9000,
+          "end_ms": 10500,
+          "target_tags": [
+            [
+              "fs",
+              "36"
+            ],
+            [
+              "i",
+              "-1"
+            ]
+          ]
+        }
+      ],
+      "required_override_tags": [
+        "an",
+        "b",
+        "fs",
+        "i",
+        "k",
+        "kf",
+        "pos",
+        "t"
+      ]
+    }
+  }
+}

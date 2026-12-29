@@ -1,0 +1,41 @@
+mpvTV third-party credits and notices
+
+mpvTV is an unofficial Android and Android TV video player powered by
+source-built mpv, FFmpeg, dav1d, libass, FreeType, FriBidi, HarfBuzz,
+libplacebo, Mbed TLS, and libunibreak, together with source-built LLVM
+compiler-rt builtins, LLVM libc++ floating-point conversion code, Android
+Bionic shared-object startup code, and bundled Rubik fallback subtitle fonts.
+
+See manifest.json for exact pinned revisions and authentic upstream license
+and copyright notices. Upstream notices remain authoritative; this summary
+does not replace them or relicense third-party source.
+
+This software is based in part on the work of the Independent JPEG Group.
+FFmpeg's pinned jfdctfst.c, jfdctint_template.c, and jrevdct.c files have no
+local mpvTV changes; existing upstream FFmpeg adaptations remain part of the
+pinned source.
+
+This software uses FreeType 2.13.3.
+Portions of this software are copyright (C) 1996-2024 The FreeType Project
+(https://www.freetype.org). All rights reserved.
+The FreeType License (FTL) is selected for the FreeType engine. FreeType's
+contributed BDF/PCF drivers and internal gzip/zlib code retain their own
+notices in this bundle.
+
+libplacebo includes fast_float (MIT selected) and generated GLAD OpenGL/EGL
+loaders. Generated GLAD output is licensed under (WTFPL OR CC0-1.0) AND
+Apache-2.0; CC0-1.0 (see CC0-1.0.txt) is selected alongside the retained
+Khronos specification and header notices.
+
+LLVM libc++ and compiler-rt license documents include Apache-2.0 WITH
+LLVM-exception and historical notices. Ryu-derived conversion units retain
+the Ulf Adams/Microsoft copyright and Boost Software License 1.0 notices.
+
+Bundled subtitle fallback fonts (assets/fonts/Rubik-*.ttf) are static
+instances derived from the pinned Google Fonts Rubik variable font under the
+SIL Open Font License 1.1 (see rubik/OFL.txt and rubik/upstream.json). Fonts
+remain separate assets under SIL OFL 1.1.
+
+Android platform shared libraries, system fonts, and hardware MediaCodec
+decoders are provided by the device operating system and are not redistributed
+in the APK.

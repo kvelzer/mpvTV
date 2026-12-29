@@ -1,0 +1,196 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 kvelzer and contributors
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version_name:
+        description: 'Release version name (e.g. 1.0.0)'
+        required: true
+        default: '1.0.0'
+      version_code:
+        description: 'Android versionCode integer (e.g. 10000)'
+        required: true
+        default: '10000'
+
+permissions:
+  contents: write
+
+jobs:
+  build-native:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: true
+      matrix:
+        abi: [armeabi-v7a, arm64-v8a]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            autoconf automake build-essential cmake curl git libtool \
+            meson nasm ninja-build patch pkg-config python3 python3-pip \
+            python3-venv unzip xz-utils yasm
+
+      - name: Install Android NDK r27c
+        run: |
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" \
+            "ndk;27.2.12479018" >/dev/null
+          mkdir -p .tools
+          ln -sfn "${ANDROID_HOME}/ndk/27.2.12479018" .tools/ndk
+
+      - name: Fetch pinned native upstream sources
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/native/fetch-engine.py
+
+      - name: Build and verify native engine (${{ matrix.abi }})
+        run: |
+          python3 scripts/native/build-engine.py --abi "${{ matrix.abi }}"
+          python3 scripts/native/verify-engine.py --abi "${{ matrix.abi }}"
+
+      - name: Stage native ABI artifacts
+        run: |
+          ABI="${{ matrix.abi }}"
+          STAGE="build/abi-stage/${ABI}"
+          mkdir -p "$STAGE/lib" "$STAGE/verify" "$STAGE/meta" "$STAGE/glad" "$STAGE/ndk"
+          cp "work/engine/prefix/${ABI}/lib/libmpvtv.so" "$STAGE/lib/libmpvtv.so"
+          cp "work/engine/verify/${ABI}/source-build-verification.json" "$STAGE/verify/source-build-verification.json"
+          cp "work/engine/build/${ABI}/mpv-embed-sub-overlay/meson-info/intro-buildoptions.json" "$STAGE/meta/"
+          cp "work/engine/build/${ABI}/ffmpeg/config.h" "$STAGE/meta/"
+          cp "work/engine/build/${ABI}/libplacebo/src/opengl/include/glad/gl.h" "$STAGE/glad/"
+          cp "work/engine/build/${ABI}/libplacebo/src/opengl/include/glad/egl.h" "$STAGE/glad/"
+          cp .tools/ndk/NOTICE "$STAGE/ndk/NOTICE"
+          cp .tools/ndk/NOTICE.toolchain "$STAGE/ndk/NOTICE.toolchain"
+
+      - name: Upload ABI artifact (${{ matrix.abi }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.abi }}
+          path: build/abi-stage/${{ matrix.abi }}
+          retention-days: 1
+
+  assemble-release:
+    needs: build-native
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Ensure Android 35 SDK platform & build-tools
+        run: |
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018" >/dev/null
+          mkdir -p .tools
+          ln -sfn "${ANDROID_HOME}" .tools/android-sdk
+          ln -sfn "${ANDROID_HOME}/ndk/27.2.12479018" .tools/ndk
+          echo "${ANDROID_HOME}/build-tools/35.0.0" >> "$GITHUB_PATH"
+
+      - name: Install host test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang ffmpeg pkg-config libavformat-dev libavutil-dev zip
+
+      - name: Fetch pinned native upstream sources (for Corresponding Source & notice check)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/native/fetch-engine.py
+
+      - name: Download ABI artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: build/abi-stage
+
+      - name: Restore dual-ABI outputs and cross-check provenance
+        run: |
+          set -euo pipefail
+          for ABI in armeabi-v7a arm64-v8a; do
+            STAGE="build/abi-stage/native-${ABI}"
+            mkdir -p "work/engine/prefix/${ABI}/lib" \
+                     "work/engine/verify/${ABI}" \
+                     "work/engine/build/${ABI}/mpv-embed-sub-overlay/meson-info" \
+                     "work/engine/build/${ABI}/ffmpeg" \
+                     "work/engine/build/${ABI}/libplacebo/src/opengl/include/glad"
+            cp "$STAGE/lib/libmpvtv.so" "work/engine/prefix/${ABI}/lib/libmpvtv.so"
+            cp "$STAGE/verify/source-build-verification.json" "work/engine/verify/${ABI}/source-build-verification.json"
+            cp "$STAGE/meta/intro-buildoptions.json" "work/engine/build/${ABI}/mpv-embed-sub-overlay/meson-info/"
+            cp "$STAGE/meta/config.h" "work/engine/build/${ABI}/ffmpeg/"
+            cp "$STAGE/glad/gl.h" "work/engine/build/${ABI}/libplacebo/src/opengl/include/glad/"
+            cp "$STAGE/glad/egl.h" "work/engine/build/${ABI}/libplacebo/src/opengl/include/glad/"
+          done
+          python3 scripts/native/export-notices.py
+          python3 scripts/native/export-notices.py --check
+
+      - name: Run host regression
+        run: bash scripts/ci/run-host-regression.sh
+
+      - name: Determine release version
+        id: version
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            VER="${{ inputs.version_name }}"
+            CODE="${{ inputs.version_code }}"
+            TAG="v${VER}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+            VER="${TAG#v}"
+            IFS='.' read -r MAJ MIN PAT <<< "${VER%%-*}"
+            CODE=$(( ${MAJ:-1} * 10000 + ${MIN:-0} * 100 + ${PAT:-0} ))
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "name=${VER}" >> "$GITHUB_OUTPUT"
+          echo "code=${CODE}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and verify signed release APK
+        env:
+          RELEASE_KEYSTORE_B64: ${{ secrets.MPVTV_RELEASE_KEYSTORE_B64 }}
+          MPVTV_RELEASE_KEY_ALIAS: ${{ secrets.MPVTV_RELEASE_KEY_ALIAS }}
+          MPVTV_RELEASE_STORE_PASSWORD: ${{ secrets.MPVTV_RELEASE_STORE_PASSWORD }}
+          MPVTV_RELEASE_KEY_PASSWORD: ${{ secrets.MPVTV_RELEASE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KS_PATH="${RUNNER_TEMP}/release.keystore"
+          if [[ -n "${RELEASE_KEYSTORE_B64:-}" ]]; then
+            printf '%s' "$RELEASE_KEYSTORE_B64" | tr -d '[:space:]' | base64 --decode > "$KS_PATH"
+            trap 'rm -f "$KS_PATH"' EXIT
+            export MPVTV_RELEASE_KEYSTORE="$KS_PATH"
+          fi
+          bash scripts/build-android.sh --release \
+            --version-name "${{ steps.version.outputs.name }}" \
+            --version-code "${{ steps.version.outputs.code }}"
+          if [[ -f build/app/app-release.apk ]]; then
+            python3 scripts/verify-apk.py build/app/app-release.apk --output work/verify-release.json
+            cp build/app/app-release.apk "build/mpvtv-${{ steps.version.outputs.tag }}.apk"
+          else
+            cp build/app/app-release-unsigned.apk "build/mpvtv-${{ steps.version.outputs.tag }}-unsigned.apk"
+          fi
+
+      - name: Package deterministic GPLv3 Corresponding Source archive
+        run: |
+          python3 scripts/package-source.py --frozen \
+            --output-dir build/release-assets \
+            --name "mpvtv-${{ steps.version.outputs.tag }}-corresponding-source"
+          cp build/mpvtv-${{ steps.version.outputs.tag }}*.apk build/release-assets/
+          (cd build/release-assets && sha256sum mpvtv-*.apk mpvtv-*-corresponding-source.tar.gz > SHA256SUMS.txt)
+          cat build/release-assets/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            build/release-assets/mpvtv-*.apk
+            build/release-assets/mpvtv-*-corresponding-source.tar.gz
+            build/release-assets/SHA256SUMS.txt
+          generate_release_notes: true

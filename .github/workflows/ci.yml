@@ -1,0 +1,71 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 kvelzer and contributors
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  host-regression:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install native test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang ffmpeg pkg-config libavformat-dev libavutil-dev
+
+      - name: Ensure Android 35 SDK platform & build-tools
+        run: |
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-35" "build-tools;35.0.0" >/dev/null
+
+      - name: Run host test suites
+        run: bash scripts/ci/run-host-regression.sh
+
+  android-compile:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Ensure Android 35 SDK platform & build-tools
+        run: |
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-35" "build-tools;35.0.0" >/dev/null
+
+      - name: Compile Android resources and Java sources
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME}"
+          BUILD_TOOLS="${SDK}/build-tools/35.0.0"
+          ANDROID_JAR="${SDK}/platforms/android-35/android.jar"
+          STUBS="${BUILD_TOOLS}/core-lambda-stubs.jar"
+          OUT="build/ci-compile"
+          mkdir -p "$OUT/gen" "$OUT/classes"
+          "$BUILD_TOOLS/aapt2" compile --dir app/src/main/res -o "$OUT/resources.zip"
+          "$BUILD_TOOLS/aapt2" link \
+            -I "$ANDROID_JAR" \
+            --manifest app/src/main/AndroidManifest.xml \
+            --java "$OUT/gen" \
+            -o "$OUT/resources.apk" \
+            "$OUT/resources.zip"
+          find app/src/main/java "$OUT/gen" -name '*.java' | sort > "$OUT/sources.txt"
+          javac -encoding UTF-8 -source 8 -target 8 \
+            -bootclasspath "$STUBS:$ANDROID_JAR" \
+            -d "$OUT/classes" @"$OUT/sources.txt"
+          echo "Android 35 compile PASS ($(wc -l < "$OUT/sources.txt") Java files)"

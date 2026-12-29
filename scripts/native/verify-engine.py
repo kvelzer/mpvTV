@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 kvelzer and contributors
+"""Verify source revisions and source-built Android engine linkage without execution."""
+import argparse
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+_NDK_ROOT = ROOT / '.tools/ndk/android-ndk-r27c'
+if not (_NDK_ROOT / 'toolchains').is_dir() and (ROOT / '.tools/ndk/toolchains').is_dir():
+    _NDK_ROOT = ROOT / '.tools/ndk'
+NDK = _NDK_ROOT / 'toolchains/llvm/prebuilt/linux-x86_64'
+SYSTEM_LIBRARIES = {'libOpenSLES.so', 'libEGL.so', 'libm.so', 'libdl.so', 'libandroid.so',
+                    'libmediandk.so', 'libz.so', 'liblog.so', 'libc.so'}
+JNI_METHODS = {'nativeCreate', 'nativeInitialize', 'nativeSet', 'nativeGet', 'nativeDestroy',
+               'nativeSurface', 'nativeCommand', 'nativePoll', 'nativeGetCached', 'nativeSetRegion',
+               'nativeSubtitleSurface', 'nativeSubtitleVideoRect', 'nativeGetCacheForwardBytes'}
+FILE_JNI_METHODS = {'nativeApiVersion', 'nativeRenameDirectory', 'nativeUnlinkFile'}
+
+
+def resolve_objdump():
+    machine = platform.machine().lower()
+    if machine in ('x86_64', 'amd64') and (NDK / 'bin/llvm-objdump').is_file():
+        return str(NDK / 'bin/llvm-objdump')
+    for candidate in ('/usr/bin/llvm-objdump-21', 'llvm-objdump-21', 'llvm-objdump'):
+        p = Path(candidate)
+        if p.is_absolute():
+            if p.is_file() and os.access(p, os.X_OK):
+                return str(p)
+        else:
+            found = shutil.which(candidate)
+            if found:
+                return found
+    raise RuntimeError('Missing llvm-objdump')
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def tree_digest(directory):
+    result = hashlib.sha256()
+    for entry in sorted(directory.rglob('*')):
+        if entry.is_file():
+            result.update(entry.relative_to(directory).as_posix().encode() + b'\0' +
+                          hashlib.sha256(entry.read_bytes()).digest())
+    return result.hexdigest()
+
+
+def verify(abi, library_path=None, link_map_path=None, output_dir=None):
+    prefix = ROOT / 'work/engine/prefix' / abi
+    library = Path(library_path).resolve() if library_path else prefix / 'lib/libmpvtv.so'
+    out = Path(output_dir).resolve() if output_dir else ROOT / 'work/engine/verify' / abi
+    out.mkdir(parents=True, exist_ok=True)
+    lock_path = ROOT / 'scripts/native/sources.lock.json'
+    lock = json.loads(lock_path.read_text())
+    sources = []
+    for entry in lock['sources']:
+        directory = ROOT / '.tools/mpv-spike' if entry['name'] == 'mpv' else ROOT / '.tools/engine-src' / entry['name']
+        if entry.get('fetch_mode') == 'archive':
+            assert tree_digest(directory) == entry['source_tree_sha256'], f'Archive source mismatch: {entry["name"]}'
+            sources.append({'name': entry['name'], 'commit': entry['commit'],
+                            'source_tree_sha256': entry['source_tree_sha256'], 'source_tree_hash_matches': True,
+                            'role': entry.get('role')})
+        elif entry.get('fetch_mode') == 'raw_files':
+            matches = all(digest(directory / file['path']) == file['sha256'] for file in entry['files'])
+            assert matches, f'Raw source mismatch: {entry["name"]}'
+            sources.append({'name': entry['name'], 'commit': entry['commit'], 'raw_file_hashes_match': matches})
+        else:
+            commit = subprocess.check_output(['git', '-C', str(directory), 'rev-parse', 'HEAD'], text=True).strip()
+            modified = subprocess.check_output(['git', '-C', str(directory), 'diff', '--name-only'], text=True).splitlines()
+            assert commit == entry['commit'], f'Source revision mismatch: {entry["name"]}'
+            assert not modified, f'Modified tracked source: {entry["name"]}: {modified}'
+            sources.append({'name': entry['name'], 'commit': commit, 'modified_tracked_files': modified})
+        assert digest(directory / entry['license_file']) == entry['license_sha256'], f'License mismatch: {entry["name"]}'
+    captures = {}
+    import importlib.util
+    patch_spec = importlib.util.spec_from_file_location('http_origin', ROOT / 'scripts/native/http-origin.py')
+    patch_module = importlib.util.module_from_spec(patch_spec); patch_spec.loader.exec_module(patch_module)
+    http_patch = patch_module.verify(ROOT / '.tools/engine-src/ffmpeg', ROOT / 'work/engine/derived/ffmpeg')
+    actual_source = ROOT / 'work/engine/build' / abi / 'ffmpeg/src'
+    assert actual_source.resolve() == (ROOT / 'work/engine/derived/ffmpeg').resolve(), 'FFmpeg source link does not select the audited derived source'
+    http_patch['compiled_source_directory'] = str(actual_source.resolve())
+
+    cue_spec = importlib.util.spec_from_file_location('subtitle_cues', ROOT / 'scripts/native/subtitle-cues.py')
+    cue_module = importlib.util.module_from_spec(cue_spec); cue_spec.loader.exec_module(cue_module)
+    cue_source = ROOT / 'work/engine/derived' / cue_module.DIRECTORY
+    tag_patch, cue_patch = cue_module.verify(ROOT / '.tools/mpv-spike', cue_source)
+
+    rtp_spec = importlib.util.spec_from_file_location('rtp_input', ROOT / 'scripts/native/rtp-input.py')
+    rtp = importlib.util.module_from_spec(rtp_spec)
+    rtp_spec.loader.exec_module(rtp)
+    rtp_source = ROOT / 'work/engine/derived' / rtp.DIRECTORY
+    rtp_patch = rtp.verify(cue_source, rtp_source)
+
+    spdif_spec = importlib.util.spec_from_file_location('spdif_passthrough', ROOT / 'scripts/native/spdif-passthrough.py')
+    spdif = importlib.util.module_from_spec(spdif_spec)
+    spdif_spec.loader.exec_module(spdif)
+    spdif_source = ROOT / 'work/engine/derived' / spdif.DIRECTORY
+    spdif_patch = spdif.verify(rtp_source, spdif_source)
+
+    embed_spec = importlib.util.spec_from_file_location('embed_sub_overlay', ROOT / 'scripts/native/embed-sub-overlay.py')
+    embed = importlib.util.module_from_spec(embed_spec)
+    embed_spec.loader.exec_module(embed)
+    mpv_source = ROOT / 'work/engine/derived' / embed.DIRECTORY
+    embed_patch = embed.verify(spdif_source, mpv_source)
+
+    command_file = ROOT / 'work/engine/build' / abi / embed.DIRECTORY / 'compile_commands.json'
+    commands = json.loads(command_file.read_bytes())
+    compiled_sources = {}
+    for name in sorted(set(cue_module.tags.FILES) | set(cue_module.C_FILES) | set(rtp.UPSTREAM) | set(spdif.UPSTREAM) | set(embed.UPSTREAM)):
+        selected = [entry for entry in commands if entry['file'] == name or entry['file'].endswith('/' + name)]
+        assert len(selected) == 1, 'Ambiguous mpv compiler input: ' + name
+        compiled = (Path(selected[0]['directory']) / selected[0]['file']).resolve()
+        expected = (mpv_source / name).resolve()
+        assert compiled == expected, 'Compiler did not select audited derived source: ' + name
+        compiled_sources[name] = {'path': str(compiled), 'sha256': digest(compiled)}
+    for patch, files in ((tag_patch, cue_module.tags.FILES), (cue_patch, cue_module.C_FILES),
+                         (rtp_patch, rtp.UPSTREAM), (spdif_patch, spdif.UPSTREAM), (embed_patch, embed.UPSTREAM)):
+        patch['compiled_source_files'] = {name: compiled_sources[name] for name in files}
+        patch['compiled_source_directory'] = str(mpv_source.resolve())
+        patch['compile_commands_sha256'] = digest(command_file)
+    tag_patch['composed_command_source_sha256'] = cue_patch['derived_files']['player/command.c']
+
+    binary = library.read_bytes()
+    assert b'mpvtv-tags\0' in binary, 'Readonly stream-tag accessor absent from linked engine'
+    assert b'mpvtv-sub-cue\0' in binary, 'Readonly subtitle cue accessor absent from linked engine'
+    assert b'mpvtv_headers_origin\0' in binary, 'Scoped HTTP option is absent from the actual linked engine'
+    assert b'libplacebo was compiled without support for dolbyvision reshaping' not in binary, 'libplacebo DOVI reshaping is disabled'
+    for name, flags in [('header', ['-hW']), ('dynamic', ['-dW']), ('segments', ['-lW']),
+                        ('dyn-symbols', ['--dyn-syms', '-W'])]:
+        content = subprocess.check_output(['readelf', *flags, str(library)], text=True)
+        (out / (name + '.txt')).write_text(content)
+        captures[name] = content
+    needed = re.findall(r'\(NEEDED\).*\[(.*?)\]', captures['dynamic'])
+    assert set(needed) <= SYSTEM_LIBRARIES, f'Unaccounted dynamic dependency: {needed}'
+    methods = set(re.findall(r'Java_io_github_kvelzer_mpvtv_player_MpvEngine_(\w+)', captures['dyn-symbols']))
+    assert methods == JNI_METHODS, f'JNI declaration/export mismatch: {methods}'
+    file_methods = set(re.findall(r'Java_io_github_kvelzer_mpvtv_core_NativeFileOps_(\w+)', captures['dyn-symbols']))
+    assert file_methods == FILE_JNI_METHODS, f'File JNI declaration/export mismatch: {file_methods}'
+    expected_jni = ({'Java_io_github_kvelzer_mpvtv_player_MpvEngine_' + name for name in JNI_METHODS}
+                    | {'Java_io_github_kvelzer_mpvtv_core_NativeFileOps_' + name for name in FILE_JNI_METHODS})
+    assert set(re.findall(r'\bJava_\w+', captures['dyn-symbols'])) == expected_jni, 'Unexpected JNI export'
+    assert not re.search(r'UND\s+renameat2(?:@|\s|$)', captures['dyn-symbols']), 'API30 libc renameat2 import is forbidden'
+    assert re.search(r'UND\s+syscall@LIBC', captures['dyn-symbols']), 'Generic API21 syscall binding absent'
+    assert 'libc++' not in captures['dynamic']
+    assert re.search(r'UND\s+unlinkat@LIBC', captures['dyn-symbols']), 'API21 unlinkat binding absent'
+
+    objdump = resolve_objdump()
+    api_code = subprocess.check_output(
+        [objdump, '-d', '--disassemble-symbols=Java_io_github_kvelzer_mpvtv_core_NativeFileOps_nativeApiVersion', str(library)],
+        text=True, timeout=30)
+    (out / 'file-api-disassembly.txt').write_text(api_code)
+    assert re.search(r'\bmov(?:s|\.w)?\s+(?:w0|r0), #(?:0x)?2\b', api_code), 'Actual file bridge does not return API2'
+    native_sources = {str(path.relative_to(ROOT)): digest(path)
+                      for path in sorted((ROOT / 'app/src/main/cpp').glob('*')) if path.is_file()}
+    alignment = [int(line.split()[-1], 16) for line in captures['segments'].splitlines() if line.strip().startswith('LOAD')]
+    assert alignment and all(value >= 16384 for value in alignment)
+    symbols = subprocess.check_output(['readelf', '-sW', str(library)], text=True)
+    region_symbols = {}
+    for function in ['mpvtv_region_set', 'mpvtv_region_open', 'mpvtv_region_read', 'mpvtv_region_seek', 'mpvtv_region_close', 'mpvtv_region_free']:
+        rows = [line for line in symbols.splitlines() if line.endswith(' ' + function)]
+        assert len(rows) == 1 and ' LOCAL ' in rows[0], 'Bounded input helper must remain private: ' + function
+        region_symbols[function] = 'local'
+    for function in ['mpvtv_set_embed_sub_window', 'mpvtv_set_embed_sub_video_rect']:
+        rows = [line for line in symbols.splitlines() if line.endswith(' ' + function)]
+        assert len(rows) == 1 and ' LOCAL ' in rows[0], 'Embed subtitle helper must remain private: ' + function
+    assert re.search(r'UND\s+pread64@LIBC', captures['dyn-symbols']), 'API21 64-bit positional read binding absent'
+    wrapper = [line for line in symbols.splitlines() if line.endswith(' __wrap_clock_gettime')]
+    assert len(wrapper) == 1 and ' LOCAL ' in wrapper[0], 'Clock wrapper must remain private'
+    assert '__real_clock_gettime' not in captures['dyn-symbols']
+    assert '__wrap_clock_gettime' not in captures['dyn-symbols']
+    assert re.search(r'UND\s+clock_gettime@LIBC', captures['dyn-symbols']), 'Original libc clock binding absent'
+    offline = os.environ.copy()
+    offline['DEBUGINFOD_URLS'] = ''
+    clock_code = subprocess.check_output(
+        [objdump, '-d', '--disassemble-symbols=mp_raw_time_init,mp_raw_time_ns,__wrap_clock_gettime', str(library)],
+        text=True, timeout=30, env=offline)
+    (out / 'clock-disassembly.txt').write_text(clock_code)
+    assert clock_code.count('<__wrap_clock_gettime>') >= 3, 'mpv timer calls do not reach the wrapper'
+    vm_setter = [line for line in symbols.splitlines() if line.endswith(' av_jni_set_java_vm')]
+    vm_getter = [line for line in symbols.splitlines() if line.endswith(' av_jni_get_java_vm')]
+    assert len(vm_setter) == 1 and len(vm_getter) == 1
+    assert ' LOCAL ' in vm_setter[0] and ' LOCAL ' in vm_getter[0]
+    link_map = Path(link_map_path).resolve() if link_map_path else ROOT / 'work/engine/logs' / abi / 'adapter-link.map'
+    map_text = link_map.read_text()
+    archives = sorted(set(re.findall(r'(/[^\s()]+\.a)\(', map_text)))
+    archive_rows = []
+    for name in archives:
+        path = Path(name)
+        assert path.exists(), f'Missing linker input: {path}'
+        assert path.parent == prefix / 'lib', f'Unaccounted/prebuilt archive input: {path}'
+        origin = 'source-built compiler support' if path.name.startswith('libclang_rt.builtins-') else 'source-built playback dependency'
+        archive_rows.append({'path': str(path), 'resolved_path': str(path.resolve()), 'sha256': digest(path), 'origin': origin})
+    crt_objects = sorted(set(re.findall(r'(/[^\s()]*crt[^\s()]*\.o)', map_text)))
+    assert crt_objects, 'No source-built CRT inputs in linker map'
+    for name in crt_objects:
+        assert Path(name).parent == prefix / 'lib/crt', f'Unaccounted/prebuilt CRT input: {name}'
+    crt_rows = [{'path': name, 'sha256': digest(Path(name)), 'origin': 'source-built Bionic shared-object CRT'} for name in crt_objects]
+
+    config = ROOT / 'work/engine/build' / abi / 'ffmpeg/config_components.h'
+    flags = dict(re.findall(r'^#define (CONFIG_[A-Z0-9_]+) ([01])$', config.read_text(), re.M))
+    dav1d_config = ROOT / 'work/engine/build' / abi / 'dav1d/config.h'
+    dav1d_flags = dict(re.findall(r'^#define ([A-Z0-9_]+) ([01])$', dav1d_config.read_text(), re.M))
+    assert flags['CONFIG_LIBDAV1D_DECODER'] == '1', 'Software AV1 decoder is absent'
+    assert any(row['path'].endswith('/libdav1d.a') for row in archive_rows), 'dav1d source archive is not linked'
+    assert ' dav1d_open' in symbols and ' ff_libdav1d_decoder' in symbols, 'Linked decoder symbols are absent'
+    assert re.search(r'\sff_rtp_demuxer$', symbols, flags=re.M), 'Linked FFmpeg RTP demuxer is absent'
+    assert re.search(r'\sff_spdif_muxer$', symbols, flags=re.M), 'Linked FFmpeg SPDIF muxer is absent'
+    assert flags.get('CONFIG_SPDIF_MUXER') == '1', 'FFmpeg SPDIF muxer config is disabled'
+    rtp_patch['linked_demuxer'] = 'ff_rtp_demuxer'
+    spdif_patch['linked_muxer'] = 'ff_spdif_muxer'
+    assert dav1d_flags['HAVE_ASM'] == '1', 'dav1d architecture assembly is disabled'
+    capability_keys = ['DCA_DECODER', 'AC3_DECODER', 'EAC3_DECODER', 'TRUEHD_DECODER', 'MLP_DECODER',
+                       'SPDIF_MUXER',
+                       'H264_DECODER', 'HEVC_DECODER', 'VP9_DECODER', 'AV1_DECODER', 'LIBDAV1D_DECODER',
+                       'ASS_DECODER', 'SSA_DECODER', 'SUBRIP_DECODER', 'WEBVTT_DECODER', 'PGSSUB_DECODER',
+                       'HTTP_PROTOCOL', 'HTTPS_PROTOCOL', 'RTSP_DEMUXER', 'HLS_DEMUXER', 'RTMP_PROTOCOL',
+                       'UDP_PROTOCOL', 'FTP_PROTOCOL', 'MMSH_PROTOCOL', 'MMST_PROTOCOL']
+    result = {'abi': abi, 'android_compile_target': 21, 'path': str(library), 'bytes': library.stat().st_size,
+              'verification_script_sha256': digest(Path(__file__)),
+              'sha256': digest(library), 'source_lock_sha256': digest(lock_path),
+              'needed': needed, 'jni_exports': sorted(methods), 'file_ops_jni_exports': sorted(file_methods),
+              'file_ops_api': {'version': 2, 'api21_unlinkat_import': True, 'version_disassembly_sha256': digest(out / 'file-api-disassembly.txt'), 'generic_syscall_binding': True, 'api30_renameat2_import': False},
+              'load_alignments': alignment,
+              'ffmpeg_jvm_setter_instances': len(vm_setter), 'ffmpeg_jvm_getter_instances': len(vm_getter),
+              'sources': sources, 'link_archives': archive_rows, 'http_origin_patch': http_patch, 'stream_tags_patch': tag_patch,
+              'subtitle_cues_patch': cue_patch, 'rtp_input_patch': rtp_patch, 'spdif_passthrough_patch': spdif_patch,
+              'embed_sub_overlay_patch': embed_patch,
+              'bounded_regions': {'jni_method': 'nativeSetRegion', 'private_helpers': region_symbols, 'api21_pread64_import': True},
+              'compiled_capability_flags': {key: flags.get('CONFIG_' + key) for key in capability_keys},
+              'link_map_sha256': digest(link_map), 'adapter_source_sha256': digest(ROOT / 'app/src/main/cpp/mpvtv_mpv.c'),
+              'native_source_sha256s': native_sources,
+              'native_build_script_sha256': digest(ROOT / 'scripts/native/build-engine.py'),
+              'clock_compatibility': {'scope': 'private final-link static references',
+                  'wrapper_is_local': True, 'original_libc_binding': True,
+                  'timer_disassembly_sha256': digest(out / 'clock-disassembly.txt')},
+              'dav1d_configuration': {key: dav1d_flags.get(key) for key in ['HAVE_ASM', 'ARCH_ARM', 'ARCH_AARCH64', 'HAVE_GETAUXVAL']},
+              'source_built_crt_objects': crt_rows}
+    (out / 'source-build-verification.json').write_text(json.dumps(result, indent=2) + '\n')
+    print(json.dumps({'abi': abi, 'bytes': result['bytes'], 'sha256': result['sha256'], 'needed': needed,
+                      'source_revisions_verified': len(sources), 'jni_methods': len(methods)}, indent=2))
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--abi', required=True, choices=['armeabi-v7a', 'arm64-v8a'])
+    parser.add_argument('--library', help='Verify a staged shared library without replacing the prefix output')
+    parser.add_argument('--link-map')
+    parser.add_argument('--output-dir')
+    args = parser.parse_args()
+    verify(args.abi, args.library, args.link_map, args.output_dir)

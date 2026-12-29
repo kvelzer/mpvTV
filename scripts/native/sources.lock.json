@@ -1,0 +1,412 @@
+{
+  "purpose": "Pinned upstream native engine sources for mpvTV (Android API 21+, armeabi-v7a & arm64-v8a)",
+  "sources": [
+    {
+      "name": "ffmpeg",
+      "url": "https://github.com/FFmpeg/FFmpeg.git",
+      "tag": "n7.1.1",
+      "commit": "db69d06eeeab4f46da15030a80d539efb4503ca8",
+      "license_label": "LGPL-3.0-or-later configured (--enable-version3 for Apache-licensed Mbed TLS3)",
+      "license_file": "COPYING.LGPLv2.1",
+      "license_sha256": "b634ab5640e258563c536e658cad87080553df6f34f62269a21d554844e58bfe",
+      "submodules": []
+    },
+    {
+      "name": "dav1d",
+      "url": "https://github.com/videolan/dav1d.git",
+      "canonical_url": "https://code.videolan.org/videolan/dav1d.git",
+      "tag": "1.5.1",
+      "commit": "42b2b24fb8819f1ed3643aa9cf2a62f03868e3aa",
+      "license_label": "BSD-2-Clause",
+      "license_file": "COPYING",
+      "license_sha256": "b327887de263238deaa80c34cdd2ff3e0ba1d35db585ce14a37ce3e74ee389e9",
+      "submodules": []
+    },
+    {
+      "name": "libass",
+      "url": "https://github.com/libass/libass.git",
+      "tag": "0.17.3",
+      "commit": "e46aedea0a0d17da4c4ef49d84b94a7994664ab5",
+      "license_label": "ISC",
+      "license_file": "COPYING",
+      "license_sha256": "f7e30699d02798351e7f839e3d3bfeb29ce65e44efa7735c225464c4fd7dfe9c",
+      "submodules": []
+    },
+    {
+      "name": "freetype",
+      "url": "https://github.com/freetype/freetype.git",
+      "tag": "VER-2-13-3",
+      "commit": "42608f77f20749dd6ddc9e0536788eaad70ea4b5",
+      "license_label": "FTL or GPL-2.0-or-later",
+      "license_file": "LICENSE.TXT",
+      "license_sha256": "2e3bbb7d7c5c396368dd0853a790ec29ce5b8647163dde42a0493fb0d6556b2b",
+      "submodules": [
+        "-72dfcc858c040c54a6a0b88fcb7e70ee186d3167 subprojects/dlg"
+      ]
+    },
+    {
+      "name": "fribidi",
+      "url": "https://github.com/fribidi/fribidi.git",
+      "tag": "v1.0.16",
+      "commit": "68162babff4f39c4e2dc164a5e825af93bda9983",
+      "license_label": "LGPL-2.1-or-later",
+      "license_file": "COPYING",
+      "license_sha256": "32434afcc8666ba060e111d715bfdb6c2d5dd8a35fa4d3ab8ad67d8f850d2f2b",
+      "submodules": []
+    },
+    {
+      "name": "harfbuzz",
+      "url": "https://github.com/harfbuzz/harfbuzz.git",
+      "tag": "10.2.0",
+      "commit": "7b27c8edd46c674e01dd226fa9e1aa7549f5c436",
+      "license_label": "MIT",
+      "license_file": "COPYING",
+      "license_sha256": "ba8f810f2455c2f08e2d56bb49b72f37fcf68f1f4fade38977cfd7372050ad64",
+      "submodules": []
+    },
+    {
+      "name": "libplacebo",
+      "url": "https://github.com/haasn/libplacebo.git",
+      "tag": "v7.349.0",
+      "commit": "1fd3c7bde7b943fe8985c893310b5269a09b46c5",
+      "license_label": "LGPL-2.1-or-later",
+      "license_file": "LICENSE",
+      "license_sha256": "b3aa400aca6d2ba1f0bd03bd98d03d1fe7489a3bbb26969d72016360af8a5c9d",
+      "submodules": [
+        " d732b2de303ce505169011d438178191136bfb00 3rdparty/Vulkan-Headers (d732b2d)",
+        " 2b2395f9ac836ffca6404424bcc252bff7aa80e4 3rdparty/fast_float (2b2395f)",
+        " d08b1aa01f8fe57498f04d47b5fa8c48725be877 3rdparty/glad (d08b1aa)",
+        " b08cd4bc64bb980df86ed2876978ae5735572280 3rdparty/jinja (b08cd4b)",
+        " c0254f0cfe51720ecc9e72e8896022af29af5b44 3rdparty/markupsafe (c0254f0)",
+        " c512ac886425f6b6b6c816d67f4cb1385cd4cc53 demos/3rdparty/nuklear (c512ac8)"
+      ]
+    },
+    {
+      "name": "mbedtls",
+      "url": "https://github.com/Mbed-TLS/mbedtls.git",
+      "tag": "v3.6.4",
+      "commit": "c765c831e5c2a0971410692f92f7a81d6ec65ec2",
+      "license_label": "Apache-2.0 OR GPL-2.0-or-later",
+      "license_file": "LICENSE",
+      "license_sha256": "9b405ef4c89342f5eae1dd828882f931747f71001cfba7d114801039b52ad09b",
+      "submodules": [
+        " 2a3e2c5ea053c14b745dbdf41f609b1edc6a72fa framework (2a3e2c5)"
+      ]
+    },
+    {
+      "name": "libunibreak",
+      "url": "https://github.com/adah1972/libunibreak.git",
+      "tag": "libunibreak_6_1",
+      "commit": "304585d8e2d63187507368d612c3d5fff1486368",
+      "license_label": "Zlib",
+      "license_file": "LICENCE",
+      "submodules": [],
+      "license_sha256": "0c57e2ec42ece17791a75d2f9b2f8e0663181be008667a507f765b3ef22522db"
+    },
+    {
+      "name": "mpv",
+      "url": "https://github.com/mpv-player/mpv.git",
+      "tag": "v0.39.0",
+      "commit": "a0fba7be57f3822d967b04f0f6b6d6341e7516e7",
+      "license_label": "GPL-2.0-or-later configured; optional LGPL build requires separate audit",
+      "license_file": "Copyright",
+      "license_sha256": "ca8f78358716ff15098bf681e07d508007e4e5f1bbcbefc5d859bef55559d00d",
+      "submodules": []
+    },
+    {
+      "name": "libcxx-charconv",
+      "url": "https://github.com/llvm/llvm-project.git",
+      "tag": "llvmorg-18.1.8",
+      "commit": "3b5b5c1ec4a3095ab096dd780e84d7ab81f3d7ff",
+      "fetch_mode": "raw_files",
+      "files": [
+        {
+          "source_path": "libcxx/src/charconv.cpp",
+          "path": "charconv.cpp",
+          "url": "https://raw.githubusercontent.com/llvm/llvm-project/3b5b5c1ec4a3095ab096dd780e84d7ab81f3d7ff/libcxx/src/charconv.cpp",
+          "sha256": "f11141aeaabfbf945505e7cf34719015753be93295e9d58e0bc52772c9c66f17"
+        },
+        {
+          "source_path": "libcxx/src/include/to_chars_floating_point.h",
+          "path": "include/to_chars_floating_point.h",
+          "url": "https://raw.githubusercontent.com/llvm/llvm-project/3b5b5c1ec4a3095ab096dd780e84d7ab81f3d7ff/libcxx/src/include/to_chars_floating_point.h",
+          "sha256": "16b3b4882654a6f0ef6a450bd158eb32720b8586f1cbcaafa06e84765bbda601"
+        },
+        {
+          "source_path": "libcxx/src/ryu/d2fixed.cpp",
+          "path": "ryu/d2fixed.cpp",
+          "url": "https://raw.githubusercontent.com/llvm/llvm-project/3b5b5c1ec4a3095ab096dd780e84d7ab81f3d7ff/libcxx/src/ryu/d2fixed.cpp",
+          "sha256": "2cce59c494dd4ab78c80438a7a417f277cd5ab407a034ced39535b7a9b19b494"
+        },
+        {
+          "source_path": "libcxx/src/ryu/d2s.cpp",
+          "path": "ryu/d2s.cpp",
+          "url": "https://raw.githubusercontent.com/llvm/llvm-project/3b5b5c1ec4a3095ab096dd780e84d7ab81f3d7ff/libcxx/src/ryu/d2s.cpp",
+          "sha256": "a737615bd17c85c2679e4fcfb2aee24ed0b8521db50ad4f64e459d40179b141c"
+        },
+        {
+          "source_path": "libcxx/src/ryu/f2s.cpp",
+          "path": "ryu/f2s.cpp",
+          "url": "https://raw.githubusercontent.com/llvm/llvm-project/3b5b5c1ec4a3095ab096dd780e84d7ab81f3d7ff/libcxx/src/ryu/f2s.cpp",
+          "sha256": "427dc841a9bc603d1336d992d1275e33ad7b82c465f8bef2d69c96c6b944bca3"
+        },
+        {
+          "source_path": "libcxx/LICENSE.TXT",
+          "path": "LICENSE.TXT",
+          "url": "https://raw.githubusercontent.com/llvm/llvm-project/3b5b5c1ec4a3095ab096dd780e84d7ab81f3d7ff/libcxx/LICENSE.TXT",
+          "sha256": "539dd7aed86e8a4f12cbdd0e6c50c189c7d74847e4fecc64ce2c6ee3a01da38b"
+        },
+        {
+          "source_path": "libcxx/src/include/ryu/common.h",
+          "path": "include/ryu/common.h",
+          "url": "https://raw.githubusercontent.com/llvm/llvm-project/3b5b5c1ec4a3095ab096dd780e84d7ab81f3d7ff/libcxx/src/include/ryu/common.h",
+          "sha256": "2da6fba68b22b90bae35b8e608be65f123b0363b0dbaa2f39c3e94033886fcbb"
+        },
+        {
+          "source_path": "libcxx/src/include/ryu/d2fixed.h",
+          "path": "include/ryu/d2fixed.h",
+          "url": "https://raw.githubusercontent.com/llvm/llvm-project/3b5b5c1ec4a3095ab096dd780e84d7ab81f3d7ff/libcxx/src/include/ryu/d2fixed.h",
+          "sha256": "eb44884fccbbfc39e21d9744fae1edc7f2cd2f1a2c59dacf2ac81cf4d62f6a3f"
+        },
+        {
+          "source_path": "libcxx/src/include/ryu/d2fixed_full_table.h",
+          "path": "include/ryu/d2fixed_full_table.h",
+          "url": "https://raw.githubusercontent.com/llvm/llvm-project/3b5b5c1ec4a3095ab096dd780e84d7ab81f3d7ff/libcxx/src/include/ryu/d2fixed_full_table.h",
+          "sha256": "b68007164e979c0cca68b19f52057065b412395d819c9900810e1729f1991726"
+        },
+        {
+          "source_path": "libcxx/src/include/ryu/d2s.h",
+          "path": "include/ryu/d2s.h",
+          "url": "https://raw.githubusercontent.com/llvm/llvm-project/3b5b5c1ec4a3095ab096dd780e84d7ab81f3d7ff/libcxx/src/include/ryu/d2s.h",
+          "sha256": "46fad5fe88cd9a9986ed4a9c8bad0c302b4f3076cebd731bad14fa4a7714a566"
+        },
+        {
+          "source_path": "libcxx/src/include/ryu/d2s_full_table.h",
+          "path": "include/ryu/d2s_full_table.h",
+          "url": "https://raw.githubusercontent.com/llvm/llvm-project/3b5b5c1ec4a3095ab096dd780e84d7ab81f3d7ff/libcxx/src/include/ryu/d2s_full_table.h",
+          "sha256": "50206d8a5d1d9f05f0041a79f450490e88251961dd8c0df93106cbf67f4fae96"
+        },
+        {
+          "source_path": "libcxx/src/include/ryu/d2s_intrinsics.h",
+          "path": "include/ryu/d2s_intrinsics.h",
+          "url": "https://raw.githubusercontent.com/llvm/llvm-project/3b5b5c1ec4a3095ab096dd780e84d7ab81f3d7ff/libcxx/src/include/ryu/d2s_intrinsics.h",
+          "sha256": "5fdbfa56dfeb2fd5f445111bf6cb9cc5410e309220043fdc8c8f20450b27f3bb"
+        },
+        {
+          "source_path": "libcxx/src/include/ryu/digit_table.h",
+          "path": "include/ryu/digit_table.h",
+          "url": "https://raw.githubusercontent.com/llvm/llvm-project/3b5b5c1ec4a3095ab096dd780e84d7ab81f3d7ff/libcxx/src/include/ryu/digit_table.h",
+          "sha256": "b9e50c0b5506de9d104fbae85272bf9e3b1987df840d3ece5d566c5921e76ec2"
+        },
+        {
+          "source_path": "libcxx/src/include/ryu/f2s.h",
+          "path": "include/ryu/f2s.h",
+          "url": "https://raw.githubusercontent.com/llvm/llvm-project/3b5b5c1ec4a3095ab096dd780e84d7ab81f3d7ff/libcxx/src/include/ryu/f2s.h",
+          "sha256": "0685f0962c4121afa0f99603484d73dfccbadc54348fe8919d87f6242107471b"
+        },
+        {
+          "source_path": "libcxx/src/include/ryu/ryu.h",
+          "path": "include/ryu/ryu.h",
+          "url": "https://raw.githubusercontent.com/llvm/llvm-project/3b5b5c1ec4a3095ab096dd780e84d7ab81f3d7ff/libcxx/src/include/ryu/ryu.h",
+          "sha256": "f2ee014117048b62d243898821b75d37f65a59688d3c929734632a147f2dba6f"
+        }
+      ],
+      "license_label": "Apache-2.0 WITH LLVM-exception",
+      "license_file": "LICENSE.TXT",
+      "license_sha256": "539dd7aed86e8a4f12cbdd0e6c50c189c7d74847e4fecc64ce2c6ee3a01da38b",
+      "submodules": []
+    },
+    {
+      "name": "compiler-rt",
+      "url": "https://github.com/llvm/llvm-project.git",
+      "tag": "llvmorg-18.1.8",
+      "commit": "3b5b5c1ec4a3095ab096dd780e84d7ab81f3d7ff",
+      "fetch_mode": "archive",
+      "archive_url": "https://github.com/llvm/llvm-project/releases/download/llvmorg-18.1.8/compiler-rt-18.1.8.src.tar.xz",
+      "archive_sha256": "e054e99a9c9240720616e927cb52363abbc8b4f1ef0286bad3df79ec8fdf892f",
+      "archive_directory": "compiler-rt-18.1.8.src",
+      "source_tree_sha256": "9ab235c23d985745985b48b05b8d423486e36eb5a4599cf112ac44154189fd59",
+      "license_label": "Apache-2.0 WITH LLVM-exception",
+      "license_file": "LICENSE.TXT",
+      "license_sha256": "1a8f1058753f1ba890de984e48f0242a3a5c29a6a8f2ed9fd813f36985387e8d",
+      "submodules": [],
+      "role": "source-built compiler support"
+    },
+    {
+      "name": "cmake",
+      "url": "https://github.com/llvm/llvm-project.git",
+      "tag": "llvmorg-18.1.8",
+      "commit": "3b5b5c1ec4a3095ab096dd780e84d7ab81f3d7ff",
+      "fetch_mode": "archive",
+      "archive_url": "https://github.com/llvm/llvm-project/releases/download/llvmorg-18.1.8/cmake-18.1.8.src.tar.xz",
+      "archive_sha256": "59badef592dd34893cd319d42b323aaa990b452d05c7180ff20f23ab1b41e837",
+      "archive_directory": "cmake-18.1.8.src",
+      "source_tree_sha256": "a8268162f9bda127e2a316dfb930566bf49af303c23a5b3bdc70861ae00d6480",
+      "license_label": "Apache-2.0 WITH LLVM-exception",
+      "license_file": "../compiler-rt/LICENSE.TXT",
+      "license_sha256": "1a8f1058753f1ba890de984e48f0242a3a5c29a6a8f2ed9fd813f36985387e8d",
+      "submodules": [],
+      "role": "build-only CMake modules"
+    },
+    {
+      "name": "bionic-crt",
+      "url": "https://android.googlesource.com/platform/bionic",
+      "tag": "ndk-r27c",
+      "commit": "a8b8cd7be9ddb06a90cc30dadfc9f6100e614201",
+      "fetch_mode": "raw_files",
+      "files": [
+        {
+          "source_path": "libc/arch-common/bionic/crtbegin_so.c",
+          "path": "crtbegin_so.c",
+          "url": "https://android.googlesource.com/platform/bionic/+/a8b8cd7be9ddb06a90cc30dadfc9f6100e614201/libc/arch-common/bionic/crtbegin_so.c?format=TEXT",
+          "encoding": "googlesource_base64",
+          "sha256": "7339e128550f8f90a254fef776c8a23b96a13190e93981cb20a588a2e6342bf3"
+        },
+        {
+          "source_path": "libc/arch-common/bionic/crtend_so.S",
+          "path": "crtend_so.S",
+          "url": "https://android.googlesource.com/platform/bionic/+/a8b8cd7be9ddb06a90cc30dadfc9f6100e614201/libc/arch-common/bionic/crtend_so.S?format=TEXT",
+          "encoding": "googlesource_base64",
+          "sha256": "9063be0da8c746bdd5e98c967c52cc658e96d7434ba2829ea01cbbc6639c1a04"
+        },
+        {
+          "source_path": "libc/arch-common/bionic/crtbrand.S",
+          "path": "crtbrand.S",
+          "url": "https://android.googlesource.com/platform/bionic/+/a8b8cd7be9ddb06a90cc30dadfc9f6100e614201/libc/arch-common/bionic/crtbrand.S?format=TEXT",
+          "encoding": "googlesource_base64",
+          "sha256": "c4d083478b33ee6c44113fb8dbecd5a156226ab98eed780a2aa7f11e534c8bcb"
+        },
+        {
+          "source_path": "libc/arch-common/bionic/__dso_handle_so.h",
+          "path": "__dso_handle_so.h",
+          "url": "https://android.googlesource.com/platform/bionic/+/a8b8cd7be9ddb06a90cc30dadfc9f6100e614201/libc/arch-common/bionic/__dso_handle_so.h?format=TEXT",
+          "encoding": "googlesource_base64",
+          "sha256": "50b6bbb9aaa1692175e45839c0b90810a962449d0b9842960caf8119595bdc32"
+        },
+        {
+          "source_path": "libc/arch-common/bionic/atexit.h",
+          "path": "atexit.h",
+          "url": "https://android.googlesource.com/platform/bionic/+/a8b8cd7be9ddb06a90cc30dadfc9f6100e614201/libc/arch-common/bionic/atexit.h?format=TEXT",
+          "encoding": "googlesource_base64",
+          "sha256": "8671df24f92b375fe8ff233e88d5b55f01e91c608ee838045431444101bf70af"
+        },
+        {
+          "source_path": "libc/arch-common/bionic/pthread_atfork.h",
+          "path": "pthread_atfork.h",
+          "url": "https://android.googlesource.com/platform/bionic/+/a8b8cd7be9ddb06a90cc30dadfc9f6100e614201/libc/arch-common/bionic/pthread_atfork.h?format=TEXT",
+          "encoding": "googlesource_base64",
+          "sha256": "bdc11ac701a0847a51a7e93760bb0fe12389b8d25b36080f1e0d1fb7ba07e2b1"
+        },
+        {
+          "source_path": "libc/private/bionic_asm_arm64.h",
+          "path": "private/bionic_asm_arm64.h",
+          "url": "https://android.googlesource.com/platform/bionic/+/a8b8cd7be9ddb06a90cc30dadfc9f6100e614201/libc/private/bionic_asm_arm64.h?format=TEXT",
+          "encoding": "googlesource_base64",
+          "sha256": "c1c141e1463072e8181fd13936a99edb1599486904a3876bf981aa322a6f3ccc"
+        },
+        {
+          "source_path": "libc/private/bionic_asm_note.h",
+          "path": "private/bionic_asm_note.h",
+          "url": "https://android.googlesource.com/platform/bionic/+/a8b8cd7be9ddb06a90cc30dadfc9f6100e614201/libc/private/bionic_asm_note.h?format=TEXT",
+          "encoding": "googlesource_base64",
+          "sha256": "57e505697ec2ab18ceda59187db33b7a9c829a9180a8721fea3afa24958b8cf1"
+        }
+      ],
+      "license_label": "BSD-2-Clause source units; BSD-3-Clause ARM64 assembly header; Apache-2.0 pthread_atfork header (API23 branch excluded at API21)",
+      "license_file": "crtbegin_so.c",
+      "license_sha256": "7339e128550f8f90a254fef776c8a23b96a13190e93981cb20a588a2e6342bf3",
+      "submodules": [],
+      "role": "source-built shared-object CRT support"
+    }
+  ],
+  "host_toolchain": "Android NDK r27c Clang 18 on x86_64 Linux hosts, or host Clang + NDK r27c API 21 sysroot on ARM64 Linux hosts; final libmpvtv.so explicitly links source-built LLVM 18.1.8 compiler-rt builtins and Bionic ndk-r27c shared-object CRT.",
+  "build_only_inputs": [
+    "Meson1.9.1",
+    "CMake",
+    "Ninja",
+    "pkg-config",
+    "Autoconf",
+    "Automake",
+    "libplacebo shader generator submodules"
+  ],
+  "source_patches": [
+    {
+      "script": "scripts/native/http-origin.py",
+      "target": "ffmpeg",
+      "files": [
+        "libavformat/http.c",
+        "libavformat/aviobuf.c",
+        "libavformat/mpvtv_http_origin.h"
+      ],
+      "purpose": "Scope custom HTTP headers, cookies, referer, and Authorization to the configured origin."
+    },
+    {
+      "script": "scripts/native/stream-tags.py",
+      "target": "mpv",
+      "files": [
+        "player/command.c",
+        "demux/demux_lavf.c"
+      ],
+      "purpose": "Expose read-only mpvtv-tags demuxer stream tags and declared video stream bitrate."
+    },
+    {
+      "script": "scripts/native/subtitle-cues.py",
+      "target": "mpv",
+      "files": [
+        "player/command.c",
+        "sub/dec_sub.c",
+        "sub/dec_sub.h",
+        "sub/sd_ass.c",
+        "sub/sd_lavc.c"
+      ],
+      "purpose": "Expose read-only mpvtv-sub-cue adjacent subtitle cue lookup across ASS and bitmap decoders."
+    },
+    {
+      "script": "scripts/native/rtp-input.py",
+      "target": "mpv",
+      "files": [
+        "stream/stream_lavf.c"
+      ],
+      "purpose": "Route rtp:// streams directly to FFmpeg's RTP demuxer."
+    },
+    {
+      "script": "scripts/native/spdif-passthrough.py",
+      "target": "mpv",
+      "files": [
+        "audio/out/ao_audiotrack.c",
+        "audio/decode/ad_spdif.c"
+      ],
+      "purpose": "Preserve IEC61937 SPDIF sample rates in AudioTrack and check FFmpeg spdif muxer availability."
+    },
+    {
+      "script": "scripts/native/embed-sub-overlay.py",
+      "target": "mpv",
+      "files": [
+        "video/out/vo_mediacodec_embed.c",
+        "video/out/vo.c",
+        "audio/out/ao_audiotrack.c",
+        "audio/out/ao_opensles.c"
+      ],
+      "purpose": "Render synchronized RGBA_8888 subtitle overlay over zero-copy MediaCodec embed, paused redraw handling, lock-safe AudioTrack pause/stop + 8-ch HBR mask, and OpenSL ES SPDIF guard."
+    }
+  ],
+  "compatibility_adjustments": [
+    {
+      "path": "scripts/native/charconv-compat.h",
+      "sha256": "0b7bae6ec459b6bc8f6633b9c766b0be9952bc06269ac8515807b5353ed872a2",
+      "purpose": "map LLVM18.1.8 assertion category absent from NDKr27c libc++ headers to Android C assert; upstream sources unchanged"
+    },
+    {
+      "purpose": "libplacebo built with cpp_eh=none and cpp_rtti=false; floating to_chars from source-built LLVM18.1.8 subset; no prebuilt C++runtime"
+    },
+    {
+      "purpose": "libmpv/FFmpeg linked statically into single independent JNI adapter; VM setter and playback use one FFmpeg image; Android package has no versioned engine SONAME"
+    },
+    {
+      "purpose": "dav1d 1.5.1 configured with ARM assembly and 8/10/12-bit decoding, tools/tests omitted; FFmpeg --enable-libdav1d supplies software AV1 rather than relying on its hardware-only native AV1 implementation"
+    },
+    {
+      "purpose": "Final adapter --nostartfiles --nodefaultlibs explicitly selects source-built compilerRT archive and Bionic API21 shared CRT; configure probes may use normal NDK prebuilt toolchain support but those objects are not included in the packaged engine"
+    }
+  ]
+}

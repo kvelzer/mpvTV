@@ -1,0 +1,30 @@
+{
+  "source": "google/fonts",
+  "commit": "096e136d61e4e0cf9aff11d38eb2cc73c07381b1",
+  "files": [
+    {
+      "file": "Rubik[wght].ttf",
+      "url": "https://raw.githubusercontent.com/google/fonts/096e136d61e4e0cf9aff11d38eb2cc73c07381b1/ofl/rubik/Rubik%5Bwght%5D.ttf",
+      "sha256": "7243c68abd1b9aee3c4a8143bfd119d72e44fb2eb7d64feef21e86f19f00fc39",
+      "bytes": 208732
+    },
+    {
+      "file": "OFL.txt",
+      "url": "https://raw.githubusercontent.com/google/fonts/096e136d61e4e0cf9aff11d38eb2cc73c07381b1/ofl/rubik/OFL.txt",
+      "sha256": "472cbe7c25441df63e9c7864b43eb3c0f4b3df950c66a76224e6cfe1eae843fb",
+      "bytes": 4384
+    },
+    {
+      "file": "METADATA.pb",
+      "url": "https://raw.githubusercontent.com/google/fonts/096e136d61e4e0cf9aff11d38eb2cc73c07381b1/ofl/rubik/METADATA.pb",
+      "sha256": "6002ab1e2eedd3c19d4aaa939df155dc8dcf2a49bf69cc3391c9d311df021a9b",
+      "bytes": 813
+    },
+    {
+      "file": "upstream.yaml",
+      "url": "https://raw.githubusercontent.com/google/fonts/096e136d61e4e0cf9aff11d38eb2cc73c07381b1/ofl/rubik/upstream.yaml",
+      "sha256": "0bcc86c424e80d8db5b0c616fe13498c90aef7294c3f7d464116d05b3a14a3ee",
+      "bytes": 206
+    }
+  ]
+}

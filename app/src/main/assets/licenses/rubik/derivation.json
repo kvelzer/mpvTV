@@ -1,0 +1,26 @@
+{
+  "source_sha256": "7243c68abd1b9aee3c4a8143bfd119d72e44fb2eb7d64feef21e86f19f00fc39",
+  "fonttools_version": "4.60.1",
+  "generator_sha256": "c644f08dccd760e9f978db53bcf9c1e4b87efdcde0f48a9b7b05385946d2b68c",
+  "outputs": [
+    {
+      "file": "Rubik-Regular.ttf",
+      "weight": 400,
+      "bytes": 124772,
+      "sha256": "ce749e247f01211cdd9dbb5c86436ba17dbe973996051c849405921907138e09"
+    },
+    {
+      "file": "Rubik-Medium.ttf",
+      "weight": 500,
+      "bytes": 124712,
+      "sha256": "fdb9740737bcf28ffde62813855fbd93526ab3ab80e87d163b83f22afeeaffc2"
+    },
+    {
+      "file": "Rubik-SemiBold.ttf",
+      "weight": 600,
+      "bytes": 124700,
+      "sha256": "5fafc4f494fd704aaadd7108b8812667d87256031ecf187e15b1bdf6da7515ab"
+    }
+  ],
+  "derivation": "Static weight instances instantiated from the pinned Google Fonts Rubik variable font (SIL OFL 1.1)."
+}
