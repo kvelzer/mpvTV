@@ -26,7 +26,7 @@ kvelzer and contributors`). The combined binary distribution is governed by
 
 | Input | Version / role | Effective terms & notes |
 |---|---|---|
-| mpv | `v0.39.0`; static player | `GPL-2.0-or-later` (`gpl=true`), exercised under GPLv3. 12 files modified via 5 derived-tree patch scripts (dated §5(a) notices injected). |
+| mpv | `v0.39.0`; static player | `GPL-2.0-or-later` (`gpl=true`), exercised under GPLv3. 13 files modified via 5 derived-tree patch scripts (dated §5(a) notices injected). |
 | FFmpeg | `n7.1.1`; codecs/demux/network | `LGPL-3.0-or-later` (`--enable-version3`, no `--enable-gpl`, no `--enable-nonfree`). Includes IJG DCT credit (`jfdctfst.c`, `jfdctint_template.c`, `jrevdct.c`). 2 files modified + 1 header added via `scripts/native/http-origin.py`. |
 | dav1d | `1.5.1`; software AV1 | `BSD-2-Clause` (8/10/12-bit + ARM/AArch64 assembly). |
 | libass | `0.17.3`; ASS/SSA renderer | `ISC`. |
@@ -51,7 +51,7 @@ injected into every modified upstream file:
 3. `scripts/native/subtitle-cues.py` → mpv `player/command.c`, `sub/dec_sub.c`, `sub/dec_sub.h`, `sub/sd_ass.c`, `sub/sd_lavc.c`
 4. `scripts/native/rtp-input.py` → mpv `stream/stream_lavf.c`
 5. `scripts/native/spdif-passthrough.py` → mpv `audio/out/ao_audiotrack.c`, `audio/decode/ad_spdif.c`
-6. `scripts/native/embed-sub-overlay.py` → mpv `video/out/vo_mediacodec_embed.c`, `video/out/vo.c`, `audio/out/ao_audiotrack.c`, `audio/out/ao_opensles.c`
+6. `scripts/native/embed-sub-overlay.py` → mpv `demux/demux.c`, `video/out/vo_mediacodec_embed.c`, `video/out/vo.c`, `audio/out/ao_audiotrack.c`, `audio/out/ao_opensles.c`
 
 ## Corresponding Source & verification
 

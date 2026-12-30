@@ -2623,7 +2623,7 @@ public final class PlayerActivity extends Activity
             .setPositiveButton("OK", null).show();
         break;
       case "About": {
-        String appVersion = "1.0.0";
+        String appVersion = "1.0.1";
         try {
           android.content.pm.PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
           if (pi != null && pi.versionName != null && !pi.versionName.isEmpty()) appVersion = pi.versionName;

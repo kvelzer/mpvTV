@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "source_lock_sha256": "23c6561af49bd4e7faec6ae049ce75cb5f8879c5a5aca4a67c00f346b6020c3c",
+  "source_lock_sha256": "8703fd140bcfc89a884945070681c30fb37fe403293444e19e38a5ab6847f54d",
   "scope": "Pinned engine, font, and selected nested notices; accompanied by complete Corresponding Source on binary release.",
   "sources": [
     {
@@ -107,7 +107,7 @@
       "abi": "armeabi-v7a",
       "mpv_gpl": true,
       "ffmpeg_license": "LGPL version 3 or later",
-      "engine_sha256": "3c33d5cf8f59c60e57a1a601a80b4b67dbbfb2e0b21e51f503614715256ed24e",
+      "engine_sha256": "24e4642be6bf26eaca3807e7e51f4fe5be2f2b61c43609971e19cfe695e922df",
       "needed_os_libraries": [
         "libOpenSLES.so",
         "libEGL.so",
@@ -119,13 +119,13 @@
         "liblog.so",
         "libc.so"
       ],
-      "verification_sha256": "5869b02e087e581259d1dd18690fe1f26a7c2c0ff783b7ecee768d2c6416c6bf"
+      "verification_sha256": "0a52e47eba2e0ecf147decbc41e06892d01c62b57eae1126cc9732ee2321da6b"
     },
     {
       "abi": "arm64-v8a",
       "mpv_gpl": true,
       "ffmpeg_license": "LGPL version 3 or later",
-      "engine_sha256": "60c96fa0d4ca1ed943b5294085bcf0d20eb6d3f818bcdb69885412120df088c3",
+      "engine_sha256": "17d22e09b4f02179bdcb9f6e6fba294eb63dcab414f494e282d274f241390277",
       "needed_os_libraries": [
         "libOpenSLES.so",
         "libEGL.so",
@@ -137,7 +137,7 @@
         "liblog.so",
         "libc.so"
       ],
-      "verification_sha256": "467850815cda25fe6d6a9efa06255b69159e00fa558fb88cd40bb68614b0916a"
+      "verification_sha256": "a79293b31f0faf01759d16d953bdcd53efc0897e4431c78d6738ff944878c16b"
     }
   ],
   "files": [

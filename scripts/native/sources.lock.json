@@ -382,12 +382,13 @@
       "script": "scripts/native/embed-sub-overlay.py",
       "target": "mpv",
       "files": [
+        "demux/demux.c",
         "video/out/vo_mediacodec_embed.c",
         "video/out/vo.c",
         "audio/out/ao_audiotrack.c",
         "audio/out/ao_opensles.c"
       ],
-      "purpose": "Render synchronized RGBA_8888 subtitle overlay over zero-copy MediaCodec embed, paused redraw handling, lock-safe AudioTrack pause/stop + 8-ch HBR mask, and OpenSL ES SPDIF guard."
+      "purpose": "Retain bounded network Matroska subtitle queues. Render synchronized RGBA_8888 subtitle overlay over zero-copy MediaCodec embed, paused redraw handling, lock-safe AudioTrack pause/stop + 8-ch HBR mask, and OpenSL ES SPDIF guard."
     }
   ],
   "compatibility_adjustments": [
