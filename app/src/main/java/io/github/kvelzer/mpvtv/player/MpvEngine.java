@@ -517,6 +517,7 @@ public final class MpvEngine implements MediaEngine {
         "audio-params/samplerate", "audio-out-params/samplerate", "audio-pts", "aid", "vid",
         "vf", "estimated-vf-fps", "video-frame-info/interlaced", "speed", "audio-delay", "secondary-sub-text", "time-pos", "video-pts", "duration", "pause",
         "sid", "secondary-sid", "sub-text", "sub-start", "sub-end", "sub-visibility", "sub-pos",
+        "secondary-sub-pos",
         "sub-delay", "sub-speed", "sub-font", "track-list/count", "eof-reached", "mpvtv-clock-stats",
         "demuxer-max-bytes", "demuxer-max-back-bytes", "cache-on-disk"};
     for (String name : properties) try {
@@ -1377,7 +1378,10 @@ public final class MpvEngine implements MediaEngine {
   }
   @Override
   public void setSubtitlePosition(int value) {
-    setSubtitleOption("sub-pos", Integer.toString(value));
+    // mpv defaults secondary-sub-pos to 0 (top of screen); keep both slots at the configured position.
+    String pos = Integer.toString(value);
+    setSubtitleOption("sub-pos", pos);
+    setSubtitleOption("secondary-sub-pos", pos);
   }
   @Override
   public void setSubtitleVisible(boolean value) {
