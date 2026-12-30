@@ -9,13 +9,13 @@ on:
   workflow_dispatch:
     inputs:
       version_name:
-        description: 'Release version name (e.g. 1.0.1)'
+        description: 'Release version name (e.g. 1.0.2)'
         required: true
-        default: '1.0.1'
+        default: '1.0.2'
       version_code:
-        description: 'Android versionCode integer (e.g. 10001)'
+        description: 'Android versionCode integer (e.g. 10002)'
         required: true
-        default: '10001'
+        default: '10002'
 
 permissions:
   contents: write

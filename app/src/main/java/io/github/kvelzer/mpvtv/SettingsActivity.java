@@ -560,7 +560,7 @@ public final class SettingsActivity extends PreferenceActivity {
 
         category(screen, "Files & Network");
         toggle("delete_subtitle_files_together", "Delete subtitle files together", true);
-        text("http_user_agent", "HTTP user agent", "", false, "Leave blank to use mpvTVPlayer/1.0.1");
+        text("http_user_agent", "HTTP user agent", "", false, "Leave blank to use mpvTVPlayer/1.0.2");
 
         category(screen, "Backup & Restore");
         Preference exportSettings = new Preference(this);
@@ -692,7 +692,7 @@ public final class SettingsActivity extends PreferenceActivity {
         }); current.addPreference(reset);
 
         category(screen, "About");
-        String appVersion = "1.0.1";
+        String appVersion = "1.0.2";
         try {
             android.content.pm.PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
             if (pi != null && pi.versionName != null && !pi.versionName.isEmpty()) appVersion = pi.versionName;
