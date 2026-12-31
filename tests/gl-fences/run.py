@@ -68,3 +68,24 @@ with tempfile.TemporaryDirectory() as tmp:
                    input=harness, text=True, check=True)
     subprocess.run([binary], check=True)
 print('OpenGL callback lifetime PASS')
+
+# A fresh checkout has no shader generator bytecode until Meson runs.
+with tempfile.TemporaryDirectory() as tmp:
+    upstream = Path(tmp) / 'source'
+    derived = Path(tmp) / 'derived'
+    original = upstream / gl_fences.FILE
+    original.parent.mkdir(parents=True)
+    original.write_bytes((ROOT / '.tools/engine-src/libplacebo' / gl_fences.FILE).read_bytes())
+    gl_fences.prepare(upstream, derived)
+    cache = derived / 'tools/__pycache__'
+    cache.mkdir(parents=True)
+    (cache / 'shader.cpython-312.pyc').write_bytes(b'cache')
+    gl_fences.verify(upstream, derived)
+    (derived / gl_fences.FILE).write_bytes(original.read_bytes())
+    try:
+        gl_fences.verify(upstream, derived)
+    except ValueError as error:
+        assert gl_fences.FILE in str(error)
+    else:
+        raise AssertionError('Unpatched callback source passed verification')
+print('OpenGL source verification PASS')

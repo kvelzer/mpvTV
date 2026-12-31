@@ -132,7 +132,8 @@ def build(abi, component, adapter_output=None):
         path.write_text('#!/usr/bin/env bash\nexec ' + shlex.join(command) + ' "$@"\n')
         path.chmod(0o755)
     env = os.environ.copy()
-    env.update(CC=str(tools / 'cc'), CXX=str(tools / 'cxx'),
+    # Keep shader generator bytecode out of the verified native source tree.
+    env.update(PYTHONDONTWRITEBYTECODE='1', CC=str(tools / 'cc'), CXX=str(tools / 'cxx'),
                AR=tc['ar'], RANLIB=tc['ranlib'], NM=tc['nm'], STRIP=tc['strip'],
                CFLAGS='-O2 -fPIC', CXXFLAGS='-O2 -fPIC',
                LDFLAGS='-Wl,-z,max-page-size=16384',

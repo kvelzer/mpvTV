@@ -23,14 +23,17 @@ def patched(source):
 
 def inventory(root):
     return {p.relative_to(root).as_posix(): sha256(p.read_bytes()).hexdigest()
-            for p in root.rglob('*') if '.git' not in p.relative_to(root).parts and p.is_file()}
+            for p in root.rglob('*') if p.is_file() and '.git' not in p.relative_to(root).parts
+            and not (p.parent.name == '__pycache__' and p.suffix == '.pyc')}
 
 
 def verify(source, derived):
     expected = inventory(source)
     expected[FILE] = sha256(patched(source)).hexdigest()
-    if inventory(derived) != expected:
-        raise ValueError(f'Unexpected libplacebo sources in {derived}')
+    actual = inventory(derived)
+    if actual != expected:
+        changed = sorted(k for k in actual.keys() | expected.keys() if actual.get(k) != expected.get(k))
+        raise ValueError(f'Unexpected libplacebo sources in {derived}: {changed[:10]}')
     return {'generator_sha256': sha256(Path(__file__).read_bytes()).hexdigest(),
             'upstream_files': {FILE: UPSTREAM}, 'derived_files': {FILE: expected[FILE]}}
 
@@ -40,7 +43,7 @@ def prepare(source, derived):
         derived.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=derived.parent) as tmp:
             tree = Path(tmp) / DIRECTORY
-            shutil.copytree(source, tree, ignore=shutil.ignore_patterns('.git'))
+            shutil.copytree(source, tree, ignore=shutil.ignore_patterns('.git', '__pycache__'))
             (tree / FILE).write_bytes(patched(source))
             try:
                 tree.rename(derived)
