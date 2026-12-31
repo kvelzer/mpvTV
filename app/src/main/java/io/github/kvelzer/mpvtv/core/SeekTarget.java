@@ -14,20 +14,34 @@ public final class SeekTarget {
     private static final long FRAME_TOLERANCE_MS = 100;
     private long target = -1;
     private long dispatchedAt = -1;
+    private boolean allowKeyframe;
     private boolean keyframeSeek;
     private long beforeClock = -1;
 
     public void clear() {
         target = dispatchedAt = beforeClock = -1;
+        allowKeyframe = false;
         keyframeSeek = false;
     }
 
     public long queue(long requested, long duration) {
         target = Math.max(0, duration > 0 ? Math.min(duration, requested) : requested);
         dispatchedAt = -1;
+        allowKeyframe = false;
         keyframeSeek = false;
         beforeClock = -1;
         return target;
+    }
+
+    public long queueStep(long position, long delta, long duration, boolean repeating) {
+        queue(position + delta, duration);
+        // A forward tap within a long GOP can snap back to the current keyframe.
+        allowKeyframe = repeating || delta < 0;
+        return target;
+    }
+
+    public boolean allowsKeyframe() {
+        return allowKeyframe;
     }
 
     public boolean queued() {

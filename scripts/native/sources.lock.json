@@ -379,16 +379,27 @@
       "purpose": "Preserve IEC61937 SPDIF sample rates in AudioTrack and check FFmpeg spdif muxer availability."
     },
     {
+      "script": "scripts/native/gl_fences.py",
+      "target": "libplacebo",
+      "files": [
+        "src/opengl/utils.c"
+      ],
+      "purpose": "Delete completed OpenGL transfer fences before dispatching callbacks."
+    },
+    {
       "script": "scripts/native/embed-sub-overlay.py",
       "target": "mpv",
       "files": [
         "demux/demux.c",
+        "demux/demux.h",
+        "demux/packet.h",
+        "demux/demux_mkv.c",
         "video/out/vo_mediacodec_embed.c",
         "video/out/vo.c",
         "audio/out/ao_audiotrack.c",
         "audio/out/ao_opensles.c"
       ],
-      "purpose": "Retain bounded network Matroska subtitle queues. Render synchronized RGBA_8888 subtitle overlay over zero-copy MediaCodec embed, paused redraw handling, lock-safe AudioTrack pause/stop + 8-ch HBR mask, and OpenSL ES SPDIF guard."
+      "purpose": "Retain bounded compressed network subtitle and alternate audio queues. Render synchronized RGBA_8888 subtitle overlay over zero-copy MediaCodec embed, paused redraw handling, lock-safe AudioTrack pause/stop + 8-ch HBR mask, and OpenSL ES SPDIF guard."
     }
   ],
   "compatibility_adjustments": [

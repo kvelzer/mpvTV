@@ -49,9 +49,9 @@ public final class DiagnosticLog {
   private static volatile boolean crashHandlerInstalled;
 
   private static final Pattern SECRET_HEADER = Pattern.compile(
-      "(?i)(authorization|proxy-authorization|cookie|set-cookie|x-api-key|api-key|x-auth-token)\\s*[:=]\\s*[^\\r\\n,;]+");
-  private static final Pattern HTTP_URL = Pattern.compile(
-      "(?i)\\b(https?|rtsp|rtmp|ftp|ftps)://([^\\s\"'<>\\]\\)]+)");
+      "(?i)(authorization|proxy-authorization|cookie|set-cookie|x-api-key|api-key|x-auth-token)\\s*[:=]\\s*[^\\r\\n]+");
+  private static final Pattern MEDIA_URL = Pattern.compile(
+      "(?i)\\b([a-z][a-z0-9+.-]*+)://([^\\s\"<>]+)");
   private static final Pattern LONG_SEGMENT = Pattern.compile("[A-Za-z0-9._~%-]{24,}");
 
   private DiagnosticLog() {}
@@ -110,7 +110,7 @@ public final class DiagnosticLog {
   public static void event(Context context, String tag, String detail) {
     if (!isEnabled(context)) return;
     installCrashHandler(context);
-    String line = timestampUtc() + " [" + tag + "] " + scrub(detail == null ? "" : detail) + "\n";
+    String line = timestampUtc() + " [" + scrub(tag) + "] " + scrub(detail == null ? "" : detail) + "\n";
     synchronized (LOCK) {
       File dir = logDir(context);
       File current = new File(dir, "app-events.log");
@@ -131,7 +131,7 @@ public final class DiagnosticLog {
   public static String scrub(String text) {
     if (text == null || text.isEmpty()) return "";
     String masked = SECRET_HEADER.matcher(text).replaceAll("$1: <redacted>");
-    Matcher urlMatcher = HTTP_URL.matcher(masked);
+    Matcher urlMatcher = MEDIA_URL.matcher(masked);
     StringBuffer sb = new StringBuffer();
     while (urlMatcher.find()) {
       String scheme = urlMatcher.group(1);
@@ -268,7 +268,7 @@ public final class DiagnosticLog {
     Api23.appendAudioOutputs(app, out);
   }
 
-  private static void appendFileTail(StringBuilder out, String title, File file, int maxBytes) {
+  static void appendFileTail(StringBuilder out, String title, File file, int maxBytes) {
     out.append("\n--- ").append(title).append(" ---\n");
     if (!file.isFile() || file.length() == 0) {
       out.append("(empty)\n");
@@ -285,7 +285,8 @@ public final class DiagnosticLog {
       String text = new String(buf, StandardCharsets.UTF_8);
       if (start > 0) {
         int nl = text.indexOf('\n');
-        if (nl >= 0 && nl + 1 < text.length()) text = text.substring(nl + 1);
+        // The header or URI scheme may precede the retained bytes.
+        text = nl < 0 ? "" : text.substring(nl + 1);
         out.append("[truncated to last ").append(buf.length).append(" of ").append(len).append(" bytes]\n");
       }
       out.append(scrub(text));

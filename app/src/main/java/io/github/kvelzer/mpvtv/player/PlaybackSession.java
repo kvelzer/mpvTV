@@ -222,9 +222,9 @@ public final class PlaybackSession {
     return seekTarget.position(clock, engine.isPlaying(), android.os.SystemClock.elapsedRealtime());
   }
 
-  public long queueStep(long delta) {
+  public long queueStep(long delta, boolean repeating) {
     pausedEnd = false;
-    return seekTarget.queue(position() + delta, engine.duration());
+    return seekTarget.queueStep(position(), delta, engine.duration(), repeating);
   }
 
   public boolean hasPendingSeek() {
@@ -256,7 +256,7 @@ public final class PlaybackSession {
     long beforeClock = engine.position();
     long duration = engine.duration();
     boolean playing = engine.isPlaying();
-    boolean fast = allowFast && playing;
+    boolean fast = allowFast && playing && seekTarget.allowsKeyframe();
     long target = seekTarget.dispatch(android.os.SystemClock.elapsedRealtime(), fast, beforeClock);
     boolean terminal = duration > 0 && target >= duration - 1 && !playing;
     if (terminal) fast = false;

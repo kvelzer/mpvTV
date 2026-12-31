@@ -29,6 +29,10 @@ instances derived from Google Fonts Rubik under the SIL Open Font License 1.1
 (see `rubik/OFL.txt`) and are distributed as separate assets alongside the
 application.
 
+On 2026-12-31, mpvTV modified libplacebo to release OpenGL transfer fences
+after completion. The source archive includes the patch generator in
+`scripts/native/gl_fences.py`.
+
 ## Binary distribution and patents
 
 Every binary release is accompanied by its complete matching Corresponding

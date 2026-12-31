@@ -186,6 +186,12 @@ set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
         log = logs / (name + '.log')
         source = ROOT / '.tools/mpv-spike' if name == 'mpv' else SOURCE / name
         build_dir = builds / name
+        if name == 'libplacebo':
+            import gl_fences
+            derived = WORK / 'derived' / gl_fences.DIRECTORY
+            gl_fences.prepare(source, derived)
+            source = derived
+            build_dir = builds / gl_fences.DIRECTORY
         if name == 'mpv':
             import importlib.util
             spec = importlib.util.spec_from_file_location('subtitle_cues', ROOT / 'scripts/native/subtitle-cues.py')

@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "source_lock_sha256": "8703fd140bcfc89a884945070681c30fb37fe403293444e19e38a5ab6847f54d",
+  "source_lock_sha256": "dc26ea3e8ceed08caede5201eef9099c63c2b7f78da023574e8b4f47ef30aa1b",
   "scope": "Pinned engine, font, and selected nested notices; accompanied by complete Corresponding Source on binary release.",
   "sources": [
     {
@@ -107,7 +107,7 @@
       "abi": "armeabi-v7a",
       "mpv_gpl": true,
       "ffmpeg_license": "LGPL version 3 or later",
-      "engine_sha256": "24e4642be6bf26eaca3807e7e51f4fe5be2f2b61c43609971e19cfe695e922df",
+      "engine_sha256": "7155d8a8bd63aec19eeb087039449d3a1a1a05317215cf50520349bde7b1b6d2",
       "needed_os_libraries": [
         "libOpenSLES.so",
         "libEGL.so",
@@ -119,13 +119,13 @@
         "liblog.so",
         "libc.so"
       ],
-      "verification_sha256": "0a52e47eba2e0ecf147decbc41e06892d01c62b57eae1126cc9732ee2321da6b"
+      "verification_sha256": "791861971d7d1ef64559c092e1f3293f77b7317ddb3e5aa9130fdcc3039e3c3e"
     },
     {
       "abi": "arm64-v8a",
       "mpv_gpl": true,
       "ffmpeg_license": "LGPL version 3 or later",
-      "engine_sha256": "17d22e09b4f02179bdcb9f6e6fba294eb63dcab414f494e282d274f241390277",
+      "engine_sha256": "962d625eb683a1a783fbdd82317fabd6c7bc4c7281f5cf35ab8f7645363740a2",
       "needed_os_libraries": [
         "libOpenSLES.so",
         "libEGL.so",
@@ -137,7 +137,7 @@
         "liblog.so",
         "libc.so"
       ],
-      "verification_sha256": "a79293b31f0faf01759d16d953bdcd53efc0897e4431c78d6738ff944878c16b"
+      "verification_sha256": "83cd37a0e514e7077ee0fda829d9b7cd80bde8859fce17148138cc94883cddf1"
     }
   ],
   "files": [
@@ -934,7 +934,7 @@
     {
       "export": "libplacebo/generated/arm64-v8a/egl.h.notice",
       "component": "libplacebo",
-      "source_path": "work/engine/build/arm64-v8a/libplacebo/src/opengl/include/glad/egl.h",
+      "source_path": "work/engine/build/arm64-v8a/libplacebo-gl-fences/src/opengl/include/glad/egl.h",
       "source_sha256": "950df69256854a044025bd2d021357b34511f40db8dd0b23ff2da2b6622148b3",
       "export_sha256": "2cdc29855f77fe9268dff15c04c32ae8ede62845a80e556512c124ee1cdc0e44",
       "bytes": 2241,
@@ -961,7 +961,7 @@
     {
       "export": "libplacebo/generated/arm64-v8a/gl.h.notice",
       "component": "libplacebo",
-      "source_path": "work/engine/build/arm64-v8a/libplacebo/src/opengl/include/glad/gl.h",
+      "source_path": "work/engine/build/arm64-v8a/libplacebo-gl-fences/src/opengl/include/glad/gl.h",
       "source_sha256": "8d46c32b601aa68b59e8df17feed70b0672207fe951870e6df8569eb21a9fef0",
       "export_sha256": "5ef014866677fe8ee442f44517067487528f3a48155f1368ea0afb81cb769497",
       "bytes": 3243,
@@ -984,7 +984,7 @@
     {
       "export": "libplacebo/generated/armeabi-v7a/egl.h.notice",
       "component": "libplacebo",
-      "source_path": "work/engine/build/armeabi-v7a/libplacebo/src/opengl/include/glad/egl.h",
+      "source_path": "work/engine/build/armeabi-v7a/libplacebo-gl-fences/src/opengl/include/glad/egl.h",
       "source_sha256": "950df69256854a044025bd2d021357b34511f40db8dd0b23ff2da2b6622148b3",
       "export_sha256": "2cdc29855f77fe9268dff15c04c32ae8ede62845a80e556512c124ee1cdc0e44",
       "bytes": 2241,
@@ -1011,7 +1011,7 @@
     {
       "export": "libplacebo/generated/armeabi-v7a/gl.h.notice",
       "component": "libplacebo",
-      "source_path": "work/engine/build/armeabi-v7a/libplacebo/src/opengl/include/glad/gl.h",
+      "source_path": "work/engine/build/armeabi-v7a/libplacebo-gl-fences/src/opengl/include/glad/gl.h",
       "source_sha256": "8d46c32b601aa68b59e8df17feed70b0672207fe951870e6df8569eb21a9fef0",
       "export_sha256": "5ef014866677fe8ee442f44517067487528f3a48155f1368ea0afb81cb769497",
       "bytes": 3243,

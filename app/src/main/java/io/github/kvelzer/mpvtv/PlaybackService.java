@@ -233,7 +233,7 @@ public final class PlaybackService extends Service {
   private void seekSession(PlaybackSession s, long requested, boolean relative) {
     if (s.hasEnded() || s.engine == null || !s.engine.isReady()) return;
     if (relative) {
-      s.queueStep(requested);
+      s.queueStep(requested, false);
       s.commitSeek();
     } else {
       s.seekExact(requested);

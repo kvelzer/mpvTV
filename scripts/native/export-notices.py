@@ -178,7 +178,7 @@ def main():
                            'engine_sha256': evidence['sha256'], 'needed_os_libraries': evidence['needed'],
                            'verification_sha256': sha(evidence_bytes)})
         for header in ('gl.h', 'egl.h'):
-            base = build / 'libplacebo/src/opengl/include/glad'
+            base = build / 'libplacebo-gl-fences/src/opengl/include/glad'
             dest = f'libplacebo/generated/{abi}/{header}.notice'
             if (base / header).is_file():
                 add('libplacebo', header, kind='legal-comments', base=base, destination=dest)

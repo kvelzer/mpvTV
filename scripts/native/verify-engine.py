@@ -80,6 +80,15 @@ def verify(abi, library_path=None, link_map_path=None, output_dir=None):
             assert not modified, f'Modified tracked source: {entry["name"]}: {modified}'
             sources.append({'name': entry['name'], 'commit': commit, 'modified_tracked_files': modified})
         assert digest(directory / entry['license_file']) == entry['license_sha256'], f'License mismatch: {entry["name"]}'
+    import gl_fences
+    gl_source = ROOT / 'work/engine/derived' / gl_fences.DIRECTORY
+    gl_patch = gl_fences.verify(ROOT / '.tools/engine-src/libplacebo', gl_source)
+    gl_commands = ROOT / 'work/engine/build' / abi / gl_fences.DIRECTORY / 'compile_commands.json'
+    gl_files = [(Path(row['directory']) / row['file']).resolve()
+                for row in json.loads(gl_commands.read_text()) if row['file'].endswith(gl_fences.FILE)]
+    assert gl_files == [(gl_source / gl_fences.FILE).resolve()], 'Unexpected OpenGL callbacks source'
+    gl_patch['compile_commands_sha256'] = digest(gl_commands)
+    gl_patch['compiled_source_directory'] = str(gl_source.resolve())
     captures = {}
     import importlib.util
     patch_spec = importlib.util.spec_from_file_location('http_origin', ROOT / 'scripts/native/http-origin.py')
@@ -114,8 +123,11 @@ def verify(abi, library_path=None, link_map_path=None, output_dir=None):
 
     command_file = ROOT / 'work/engine/build' / abi / embed.DIRECTORY / 'compile_commands.json'
     commands = json.loads(command_file.read_bytes())
+    # The derivation check above covers headers as well. Only translation
+    # units have their own entries in the compilation database.
+    embed_c_files = [name for name in embed.UPSTREAM if name.endswith('.c')]
     compiled_sources = {}
-    for name in sorted(set(cue_module.tags.FILES) | set(cue_module.C_FILES) | set(rtp.UPSTREAM) | set(spdif.UPSTREAM) | set(embed.UPSTREAM)):
+    for name in sorted(set(cue_module.tags.FILES) | set(cue_module.C_FILES) | set(rtp.UPSTREAM) | set(spdif.UPSTREAM) | set(embed_c_files)):
         selected = [entry for entry in commands if entry['file'] == name or entry['file'].endswith('/' + name)]
         assert len(selected) == 1, 'Ambiguous mpv compiler input: ' + name
         compiled = (Path(selected[0]['directory']) / selected[0]['file']).resolve()
@@ -123,7 +135,7 @@ def verify(abi, library_path=None, link_map_path=None, output_dir=None):
         assert compiled == expected, 'Compiler did not select audited derived source: ' + name
         compiled_sources[name] = {'path': str(compiled), 'sha256': digest(compiled)}
     for patch, files in ((tag_patch, cue_module.tags.FILES), (cue_patch, cue_module.C_FILES),
-                         (rtp_patch, rtp.UPSTREAM), (spdif_patch, spdif.UPSTREAM), (embed_patch, embed.UPSTREAM)):
+                         (rtp_patch, rtp.UPSTREAM), (spdif_patch, spdif.UPSTREAM), (embed_patch, embed_c_files)):
         patch['compiled_source_files'] = {name: compiled_sources[name] for name in files}
         patch['compiled_source_directory'] = str(mpv_source.resolve())
         patch['compile_commands_sha256'] = digest(command_file)
@@ -154,9 +166,11 @@ def verify(abi, library_path=None, link_map_path=None, output_dir=None):
     assert re.search(r'UND\s+unlinkat@LIBC', captures['dyn-symbols']), 'API21 unlinkat binding absent'
 
     objdump = resolve_objdump()
+    offline = os.environ.copy()
+    offline['DEBUGINFOD_URLS'] = ''
     api_code = subprocess.check_output(
         [objdump, '-d', '--disassemble-symbols=Java_io_github_kvelzer_mpvtv_core_NativeFileOps_nativeApiVersion', str(library)],
-        text=True, timeout=30)
+        text=True, timeout=30, env=offline)
     (out / 'file-api-disassembly.txt').write_text(api_code)
     assert re.search(r'\bmov(?:s|\.w)?\s+(?:w0|r0), #(?:0x)?2\b', api_code), 'Actual file bridge does not return API2'
     native_sources = {str(path.relative_to(ROOT)): digest(path)
@@ -178,8 +192,6 @@ def verify(abi, library_path=None, link_map_path=None, output_dir=None):
     assert '__real_clock_gettime' not in captures['dyn-symbols']
     assert '__wrap_clock_gettime' not in captures['dyn-symbols']
     assert re.search(r'UND\s+clock_gettime@LIBC', captures['dyn-symbols']), 'Original libc clock binding absent'
-    offline = os.environ.copy()
-    offline['DEBUGINFOD_URLS'] = ''
     clock_code = subprocess.check_output(
         [objdump, '-d', '--disassemble-symbols=mp_raw_time_init,mp_raw_time_ns,__wrap_clock_gettime', str(library)],
         text=True, timeout=30, env=offline)
@@ -233,7 +245,7 @@ def verify(abi, library_path=None, link_map_path=None, output_dir=None):
               'ffmpeg_jvm_setter_instances': len(vm_setter), 'ffmpeg_jvm_getter_instances': len(vm_getter),
               'sources': sources, 'link_archives': archive_rows, 'http_origin_patch': http_patch, 'stream_tags_patch': tag_patch,
               'subtitle_cues_patch': cue_patch, 'rtp_input_patch': rtp_patch, 'spdif_passthrough_patch': spdif_patch,
-              'embed_sub_overlay_patch': embed_patch,
+              'embed_sub_overlay_patch': embed_patch, 'gl_fences_patch': gl_patch,
               'bounded_regions': {'jni_method': 'nativeSetRegion', 'private_helpers': region_symbols, 'api21_pread64_import': True},
               'compiled_capability_flags': {key: flags.get('CONFIG_' + key) for key in capability_keys},
               'link_map_sha256': digest(link_map), 'adapter_source_sha256': digest(ROOT / 'app/src/main/cpp/mpvtv_mpv.c'),

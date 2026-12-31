@@ -2623,7 +2623,7 @@ public final class PlayerActivity extends Activity
             .setPositiveButton("OK", null).show();
         break;
       case "About": {
-        String appVersion = "1.0.2";
+        String appVersion = "1.0.3";
         try {
           android.content.pm.PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
           if (pi != null && pi.versionName != null && !pi.versionName.isEmpty()) appVersion = pi.versionName;
@@ -4952,7 +4952,7 @@ public final class PlayerActivity extends Activity
   }
   private void seekByDelta(long deltaMs, boolean repeating) {
     if (!playerAvailable() || !engine.isReady() || session.hasEnded()) return;
-    long target = session.queueStep(deltaMs);
+    long target = session.queueStep(deltaMs, repeating);
     if (controls) refreshControlsState(target, engine.duration());
     String prefix = SeekTarget.formatStepDelta(deltaMs) + "  ";
     showHud(prefix + Ui.time(target));

@@ -51,6 +51,19 @@ public final class CoreTest {
                 "Clamp both edges");
         target.clear();
         check(!target.active() && target.dispatch(6300)<0, "Stale timer after item change is inert");
+        check(target.queueStep(100_000, 10_000, 7_200_000, false) == 110_000
+                && !target.allowsKeyframe(), "Forward tap must not snap back to the current keyframe");
+        target.dispatch(7_000, target.allowsKeyframe(), 100_000);
+        check(target.position(106_500, true, 7_080) == 110_000 && target.active(),
+                "Forward tap waits for the exact target past an earlier keyframe");
+        check(target.position(110_010, true, 7_200) == 110_010 && !target.active(),
+                "Forward tap settles at the requested time");
+        target.queueStep(110_000, 10_000, 0, true);
+        check(target.allowsKeyframe(), "Held forward can use fast seeking");
+        target.queueStep(120_000, 10_000, 0, false);
+        check(!target.allowsKeyframe(), "Fresh tap replaces pending hold precision");
+        target.queueStep(130_000, -10_000, 0, false);
+        check(target.allowsKeyframe(), "Backward tap keeps fast seeking");
         target.queue(110_000, 7_200_000);
         check(target.dispatch(10_000, true, 100_000) == 110_000, "Playing keyframe seek dispatches cleanly");
         check(target.position(100_100, true, 10_050) == 110_000 && target.active(),
@@ -1042,6 +1055,31 @@ public final class CoreTest {
             "Active live disk cache accounts for existing file bytes plus remaining reserve headroom");
         check(BufferPolicy.computeLiveDiskLimitBytes(2048, 0L, 850L * MiB, 128) == 0L,
             "Live disk cache returns 0 when headroom cannot exceed RAM cap");
+
+        String secret = "FixtureMarker";
+        for (String line : new String[] {
+                "Cookie: a=value; b=" + secret, "Set-Cookie: x=1, b=" + secret,
+                "Authorization: Bearer " + secret, "https://example.invalid/x?k=" + secret,
+                "smb://user:" + secret + "@example.invalid/share",
+                "webdavs://user:a)" + secret + "@example.invalid/path"}) {
+            String clean = DiagnosticLog.scrub(line + "\nNext event");
+            check(!clean.contains(secret) && clean.endsWith("\nNext event"),
+                    "Scrub complete secret without consuming next event");
+        }
+        java.io.File tail = java.io.File.createTempFile("report-tail", ".log");
+        try {
+            for (String end : new String[]{"", "\n", "\nNext event"}) {
+                try (java.io.FileOutputStream stream = new java.io.FileOutputStream(tail)) {
+                    stream.write(("Cookie: " + secret + end).getBytes("UTF-8"));
+                }
+                StringBuilder report = new StringBuilder();
+                DiagnosticLog.appendFileTail(report, "fixture", tail, secret.length() + end.length());
+                check(report.indexOf(secret) < 0 && (end.length() < 2 || report.indexOf("Next event") >= 0),
+                        "Discard truncated first line of report tail");
+            }
+        } finally {
+            tail.delete();
+        }
 
         java.util.Map<String, Object> samplePrefs = new java.util.LinkedHashMap<>();
         samplePrefs.put("tv_mode", true);

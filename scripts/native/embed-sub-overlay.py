@@ -12,7 +12,7 @@
 3. ao_audiotrack.c: lock-safe stop()/set_pause(), 0-byte underrun wait, and
    8-channel HBR IEC61937 channel mask for TrueHD / DTS-HD MA.
 4. ao_opensles.c: reject SPDIF passthrough formats early.
-5. demux.c: reuse bounded subtitle queues on network Matroska input.
+5. demux.c, demux.h, packet.h and demux_mkv.c: reuse bounded network track queues.
 """
 
 import hashlib
@@ -23,6 +23,9 @@ import shutil
 DIRECTORY = "mpv-embed-sub-overlay"
 RECORD = "mpvtv-embed-sub-overlay.json"
 UPSTREAM = {
+    "demux/packet.h": "1ce045fdf13cc42203a181d94e19ccc13a64bf1d75ebac1888976758273139d7",
+    "demux/demux.h": "6613229f9c30e7f49f66f971492b6891461c2196592472c9e36e1268491ef59d",
+    "demux/demux_mkv.c": "a046d1c3e60f937f95aad5240e46ea0d5078d57d84f3036a4224635a333e9d7a",
     "demux/demux.c": "3b670e1553f90362e11368c05a4d55b202ac86ae1b5895c67dbd6847fe2511b3",
     "video/out/vo_mediacodec_embed.c": "2c7012de990767e1751342d9b140c1029c8fcee1b28da395a5d9d42dced8d4b5",
     "video/out/vo.c": "4403dc852498403a79569489bcd15feaeb13774b882178895f09f241ea6e6ea6",
@@ -767,188 +770,261 @@ def replace_once(data, old, new, path):
     return data.replace(old_bytes, new.encode(), 1)
 
 
-def patch_subtitle_cache(original):
-    """Reuse mpv's sparse packet queues for unselected network MKV text tracks."""
-    data = b"/* Modified 2026-12-30 by kvelzer for mpvTV: bounded subtitle track switching. */\n" + original
+def patch_mkv_gap(original):
+    anchor = "static int demux_mkv_read_cues(demuxer_t *demuxer)"
+    helper = """// Called under the demux lock outside low-level seeks. The file cue
+// table is finalized during open or seek. Never inspect a growing index.
+bool mpvtv_mkv_sub_gap(struct demuxer *demuxer, int track, double now)
+{
+    struct mkv_demuxer *mkv = demuxer->priv;
+    if (!mkv->index_complete || !mkv->index_has_durations)
+        return false;
+
+    // Bound the work done while holding the demux lock on a track switch.
+    if (mkv->num_indexes > 262144)
+        return false;
+    bool indexed = false;
+    for (size_t i = 0; i < mkv->num_indexes; i++) {
+        const struct mkv_index *cue = &mkv->indexes[i];
+        if (cue->tnum != track)
+            continue;
+        if (cue->timecode < 0 || cue->duration <= 0)
+            return false;
+        indexed = true;
+        double start = (double)cue->timecode * mkv->tc_scale / 1e9;
+        double end = start + (double)cue->duration * mkv->tc_scale / 1e9;
+        if (start <= now && end >= now)
+            return false;
+    }
+    return indexed;
+}
+
+"""
+    return (b"/* Modified 2026-12-30 by kvelzer for mpvTV: check indexed subtitle gaps. */\n"
+            + replace_once(original, anchor, helper + anchor, "demux/demux_mkv.c: cue lookup"))
+
+
+def patch_track_cache(original):
+    """Reuse compressed audio and subtitle packets in the network demux cache."""
+    data = b"/* Modified 2026-12-31 by kvelzer for mpvTV: share bounded audio and subtitle history. */\n" + original
 
     def change(old, new):
         nonlocal data
         data = replace_once(data, old, new, "demux/demux.c: " + old.splitlines()[0])
 
     change("    bool using_network_cache_opts;", """    bool using_network_cache_opts;
-    int retained_subs;""")
-    change("    bool selected;          // user wants packets from this stream", """    bool retain_sub;        // passive packet collection, never a decoder request
+    struct demux_stream *passive[64];
+    int retained_tracks;
+    int text_tracks;""")
+    change("    bool selected;          // user wants packets from this stream", """    // Passive collection never starts a decoder.
+    enum { KEEP_NONE, KEEP_TEXT, KEEP_PGS, KEEP_DVB, KEEP_DVD,
+           KEEP_STATEFUL, KEEP_AUDIO } retention;
     bool selected;          // user wants packets from this stream""")
     change("    uint64_t tail_cum_pos;  // cumulative size including tail packet", """    uint64_t tail_cum_pos;  // cumulative size including tail packet
-    bool sub_gap;           // incomplete coverage until a fresh range
+    bool sub_pruned;
+    bool track_gap;           // incomplete coverage until a fresh range
+    bool track_resuming;      // skip only previously cached file positions
     double sub_lost_end;    // latest end of any evicted subtitle""")
-    change("    queue->head = dp->next;", """    if (queue->ds->retain_sub) {
+    change("    queue->head = dp->next;", """    if (queue->ds->retention == KEEP_TEXT) {
         double end = dp->pts != MP_NOPTS_VALUE && dp->duration > 0
                    ? dp->pts + dp->duration : INFINITY;
         queue->sub_lost_end = MPMAX(queue->sub_lost_end, end);
+    } else if (queue->ds->retention && queue->ds->type == STREAM_SUB) {
+        // Lost bitmap state is recoverable only at a new restart.
+        queue->sub_pruned = true;
     }
     queue->head = dp->next;""")
     change("    queue->head = queue->tail = NULL;", """    queue->head = queue->tail = NULL;
-    queue->sub_gap = false;
+    queue->sub_pruned = false;
+    queue->track_gap = false;
+    queue->track_resuming = false;
     queue->sub_lost_end = MP_NOPTS_VALUE;""")
 
     anchor = "static void update_stream_selection_state(struct demux_internal *in,"
     change(anchor, """// Passive packets have no reader_head. They count against the existing
 // back buffer and can be evicted by prune_old_packets like any other data.
-static bool sub_fits(struct demux_queue *q, size_t extra)
+static void discard_passive_track(struct demux_queue *q)
 {
-    struct demux_internal *in = q->ds->in;
-    if (!q->ds->retain_sub || q->sub_gap || !in->seekable_cache ||
-        in->back_demuxing || q->range != in->current_range)
-        return false;
-    size_t limit = MPMIN(in->max_bytes_bw / 8, 1024 * 1024) / in->retained_subs;
-    uint64_t bytes = q->head ? q->tail_cum_pos - q->head->cum_pos : 0;
-    return bytes + q->index_size * sizeof(*q->index) + extra <= limit;
-}
-
-static void discard_passive_sub(struct demux_queue *q)
-{
+    assert(!q->ds->selected);
     clear_queue(q);
-    q->sub_gap = true;
+    q->track_gap = true;
 }
 
-""" + anchor)
-    change("""    ds->eof = false;
-    ds->refreshing = false;
-
-    // We still have""", """    if (ds->retain_sub && ds->refreshing)
-        ds->queue->sub_gap = true;
-    ds->eof = false;
-    ds->refreshing = false;
-
-    // We still have""")
-    change("""        if (!ds->selected)
-            clear_queue(range->streams[ds->index]);""", """        if (!ds->selected) {
-            struct demux_queue *q = range->streams[ds->index];
-            if (!ds->retain_sub)
-                clear_queue(q);
-            else if (!sub_fits(q, 0))
-                discard_passive_sub(q);
-        }""")
-    # Keep inactive tracks out of range joins and resume seeks. A join can
-    # bridge a hole in a sparse queue without a matching overlap packet.
-    change("""        if (!ds->global_correct_pos && !ds->global_correct_dts) {""", """        if (ds->retain_sub && !ds->selected)
-            continue;
-        if (!ds->global_correct_pos && !ds->global_correct_dts) {""")
-    change("        // First new packet that is appended to the current range.", """        if (ds->retain_sub && !ds->selected) {
-            discard_passive_sub(q1);
-            continue;
-        }
-        if (ds->retain_sub)
-            q1->sub_gap = true;
-        // First new packet that is appended to the current range.""")
-    change("            // Remove all packets which cannot be involved in seeking.", """            if (queue->ds->retain_sub && !queue->ds->selected)
-                discard_passive_sub(queue);
-            // Remove all packets which cannot be involved in seeking.""")
-    change("        struct demux_packet *target = find_seek_target(queue, pts, flags);", """        if (ds->retain_sub && !ds->selected)
-            continue;
-        struct demux_packet *target = find_seek_target(queue, pts, flags);""")
-
-    change("    // In case the cache was reduced in size.", """    // Apply live buffer reductions to idle tracks as well.
-    if (in->retained_subs) {
-        for (int n = 0; n < in->num_streams; n++) {
-            struct demux_stream *ds = in->streams[n]->ds;
-            if (ds->retain_sub && !ds->selected && !sub_fits(ds->queue, 0))
-                discard_passive_sub(ds->queue);
-        }
-    }
-
-    // In case the cache was reduced in size.""")
-    # The MKV reader consults this under the lock for each block and also
-    # when computing seek preroll. Do not change the latter or user seeks.
-    change("    r = stream->ds->selected;", """    struct demux_stream *ds = stream->ds;
-    r = ds->selected || (ds->retain_sub && !ds->queue->sub_gap &&
-                         ds->in->seeking_in_progress == MP_NOPTS_VALUE);""")
-    change("""        update_opts(demuxer);
-
-        demux_update(demuxer, MP_NOPTS_VALUE);""", """        update_opts(demuxer);
-
-        // Only independent text cues in top-level seekable network MKV.
-        // Never start extra streams, decoders, or bitmap decompression.
-        if (desc == &demuxer_desc_matroska && demuxer->is_network &&
-            demuxer->seekable && !demuxer->partially_seekable &&
-            in->can_cache && in->seekable_cache && in->max_bytes_bw) {
-            for (int n = 0; n < in->num_streams && in->retained_subs < 8; n++) {
-                struct sh_stream *sh = in->streams[n];
-                if (sh->type != STREAM_SUB)
-                    continue;
-                const char *c = sh->codec->codec;
-                if (strcmp(c, "subrip") && strcmp(c, "ass") &&
-                    strcmp(c, "webvtt") && strcmp(c, "webvtt-webm"))
-                    continue;
-                sh->ds->retain_sub = true;
-                in->retained_subs++;
-            }
-        }
-
-        demux_update(demuxer, MP_NOPTS_VALUE);""")
-
-    # Add only to the cache. Don't advance demux_ts, signal a reader, write
-    # a disk cache file or touch the recorder on behalf of an inactive track.
-    change("""    in->after_seek = false;
-    in->after_seek_to_start = false;
-
-    double ts = dp->dts""", """    if (ds->retain_sub && !ds->selected) {
-        struct demux_queue *q = ds->queue;
-        size_t bytes = demux_packet_estimate_total_size(dp);
-        if (in->seeking || q->sub_gap) {
-            talloc_free(dp);
-            return;
-        }
-        if (!dp->keyframe || dp->pts == MP_NOPTS_VALUE || dp->pos < 0 ||
-            (q->tail && dp->pos <= q->last_pos) ||
-            !sub_fits(q, bytes) || (q->tail && dp->pts < q->tail->pts)) {
-            discard_passive_sub(q);
-            talloc_free(dp);
-            return;
-        }
-        dp->cum_pos = q->tail_cum_pos;
-        q->tail_cum_pos += bytes;
-        in->total_bytes += bytes;
-        if (q->tail)
-            q->tail->next = dp;
-        else
-            q->head = dp;
-        q->tail = dp;
-        q->last_ts = dp->pts;
-        q->last_pos = dp->pos;
-        q->last_dts = dp->dts;
-        q->correct_dts = false; // Matroska subtitle DTS is typically unset.
-        adjust_seek_range_on_packet(ds, dp);
-        if (!sub_fits(q, 0)) // index growth is charged to the same budget
-            discard_passive_sub(q);
-        else
-            prune_old_packets(in);
-        return;
-    }
-
-    in->after_seek = false;
-    in->after_seek_to_start = false;
-
-    double ts = dp->dts""")
-
-    anchor = "// Called locked.\nstatic void refresh_track("
-    change(anchor, """// player/loadfile.c subtracts 10 s for subtitle preroll. Rewind only
-// the subtitle reader. A short range after a seek is usable if the cue
-// at the playback position is already present. Otherwise require coverage
-// of the preroll, including when there are no cues in the interval.
-static bool resume_cached_sub(struct demux_stream *ds, double ref_pts)
+static uint64_t track_bytes(struct demux_queue *q)
 {
-    struct demux_internal *in = ds->in;
-    struct demux_queue *q = ds->queue;
-    if (!ds->retain_sub || !sub_fits(q, 0) || in->seeking || in->after_seek ||
-        ds->eager || ref_pts == MP_NOPTS_VALUE ||
-        q->range->seek_start == MP_NOPTS_VALUE)
-        return false;
+    uint64_t bytes = q->head ? q->tail_cum_pos - q->head->cum_pos : 0;
+    return bytes + q->index_size * sizeof(*q->index);
+}
 
-    double now = ref_pts + 10.0;
-    if (q->sub_lost_end > now || now < q->range->seek_start)
+// Reserve text history independently. Audio and bitmap queues may borrow
+// each other's unused space within the original combined back-cache cap.
+// Count the candidate even during promotion, when it is already selected.
+static bool track_fits(struct demux_queue *q, size_t extra)
+{
+    struct demux_stream *ds = q->ds;
+    struct demux_internal *in = ds->in;
+    if (!ds->retention || !in->seekable_cache || in->back_demuxing)
         return false;
+    uint64_t share = in->max_bytes_bw / 8;
+    bool text = ds->retention == KEEP_TEXT;
+    uint64_t limit = text ? MPMIN(share, 1024 * 1024) / in->text_tracks
+        : ds->retention == KEEP_AUDIO ? 24 * 1024 * 1024 : 8 * 1024 * 1024;
+    uint64_t total = extra, borrowed = 0;
+    for (int n = 0; n < in->retained_tracks; n++) {
+        struct demux_stream *other = in->passive[n];
+        if (other != ds && (other->selected || text || other->retention == KEEP_TEXT))
+            continue;
+        for (int i = 0; i < in->num_ranges; i++) {
+            uint64_t bytes = track_bytes(in->ranges[i]->streams[other->index]);
+            if (other->type == ds->type)
+                total += bytes;
+            else
+                borrowed += bytes;
+        }
+    }
+    if (!text) {
+        uint64_t pool = MPMIN(3 * share, 24 * 1024 * 1024) +
+                        MPMIN(2 * share, 8 * 1024 * 1024);
+        limit = MPMIN(limit, pool - MPMIN(pool, borrowed));
+    }
+    for (int i = 0; !ds->selected && total > limit && i < in->num_ranges; i++) {
+        struct demux_queue *old = in->ranges[i]->streams[ds->index];
+        if (old == q)
+            break;
+        total -= track_bytes(old);
+        discard_passive_track(old);
+    }
+    return !q->track_gap && total <= limit;
+}
+
+static void trim_passive_track(struct demux_stream *ds)
+{
+    if (!ds->retention || ds->selected)
+        return;
+    if (!ds->in->seekable_cache || ds->in->back_demuxing) {
+        for (int i = 0; i < ds->in->num_ranges; i++)
+            discard_passive_track(ds->in->ranges[i]->streams[ds->index]);
+    } else if (!track_fits(ds->queue, 0)) {
+        discard_passive_track(ds->queue);
+    }
+}
+
+// Both queues collected every block in their respective A/V intervals.
+// Sparse streams need not have a packet at the seam. Require reliable
+// file positions and reject any lost cues extending into the reused tail.
+static bool track_joinable(struct demux_queue *left, struct demux_queue *right)
+{
+    if (left->ds->refreshing || left->track_gap || right->track_gap || !left->correct_pos ||
+        !right->correct_pos || right->sub_lost_end > left->range->seek_end)
+        return false;
+    // Audio must have an exact overlap. Never bridge missing samples.
+    if (left->ds->retention == KEEP_AUDIO) {
+        if (!left->tail || !right->head)
+            return false;
+        for (struct demux_packet *p = right->head; p; p = p->next) {
+            if (p->pos >= left->last_pos)
+                return p->pos == left->last_pos && p->pts == left->tail->pts;
+        }
+        return false;
+    }
+    for (struct demux_packet *p = right->head; p; p = p->next) {
+        if (p->pos > left->last_pos)
+            return !left->tail || p->pts >= left->tail->pts;
+        if (p->pos == left->last_pos && left->tail &&
+            (p->pts != left->tail->pts || p->duration != left->tail->duration))
+            return false;
+    }
+    return true;
+}
+
+// Read only the segment headers needed to find a decoder restart.
+// The payload is still in memory here, including for disk-backed playback.
+static bool bitmap_restart(struct demux_stream *ds, struct demux_packet *dp)
+{
+    const uint8_t *p = dp->buffer;
+    size_t len = dp->len;
+    if (ds->retention == KEEP_PGS) {
+        // Presentation composition segment followed by its state byte.
+        if (len < 14 || p[0] != 0x16)
+            return false;
+        size_t size = p[1] * 256u + p[2];
+        return size >= 11 && size <= len - 3 && (p[10] >> 6) != 0;
+    }
+    if (ds->retention == KEEP_DVB) {
+        while (len >= 6 && p[0] == 0x0f) {
+            size_t size = p[4] * 256u + p[5];
+            if (size > len - 6)
+                return false;
+            if (p[1] == 0x10 && size >= 2) {
+                unsigned state = (p[7] >> 2) & 3;
+                return state == 1 || state == 2;
+            }
+            p += size + 6;
+            len -= size + 6;
+        }
+    }
+    return ds->retention == KEEP_DVD && dp->keyframe;
+}
+
+// A bitmap can use a previous palette, object or page. Replay all packets
+// from the last independent composition, including intervening clears.
+static bool stateful_coverage(struct demux_queue *q, double now,
+                              struct demux_packet **reader)
+{
+    struct demux_packet *start = q->range->is_bof && !q->sub_pruned
+                               ? q->head : NULL;
+    for (struct demux_packet *p = q->head; p; p = p->next) {
+        if (p->pts > now)
+            break;
+        if (p->track_restart)
+            start = p;
+    }
+    if (reader)
+        *reader = start;
+    if (start)
+        return true;
+    // A silent preroll followed by an independent picture can also
+    // start a fresh decoder. Never skip a dependent composition.
+    if (!q->sub_pruned && q->head && q->head->pts > now &&
+        q->head->track_restart && q->range->seek_start <= now - 10.0) {
+        if (reader)
+            *reader = q->head;
+        return true;
+    }
+    return !q->head && q->range->is_bof && !q->sub_pruned;
+}
+
+// mpv synchronizes the reinitialized decoder to the video clock. Give
+// it up to 250 ms of compressed preroll and require data past the target.
+static bool audio_coverage(struct demux_queue *q, double now,
+                           struct demux_packet **reader)
+{
+    if (q->track_gap || !q->head || q->last_ts < now ||
+        q->last_ts == MP_NOPTS_VALUE || !q->correct_pos)
+        return false;
+    struct demux_packet *p = find_seek_target(q, now - 0.25, 0);
+    if (!p || p->pts == MP_NOPTS_VALUE || p->pts > now + 0.05 ||
+        p->pts < now - 1.0 - q->ds->sh->seek_preroll)
+        return false;
+    if (reader)
+        *reader = p;
+    return true;
+}
+
+// A cached range entered directly needs the same preroll as a track
+// switch. An empty packet list alone cannot certify a silent interval.
+static bool track_coverage(struct demux_queue *q, double now,
+                         struct demux_packet **reader)
+{
+    struct demux_stream *ds = q->ds;
+    struct demux_internal *in = ds->in;
+    double ref_pts = now - 10.0;
+    if (q->track_gap || q->sub_lost_end > now || now < q->range->seek_start)
+        return false;
+    if (ds->retention == KEEP_AUDIO)
+        return audio_coverage(q, now, reader);
+    if (ds->retention != KEEP_TEXT)
+        return stateful_coverage(q, now, reader);
     bool covered = q->range->is_bof || q->range->seek_start <= ref_pts;
     struct demux_packet *first = NULL;
     for (struct demux_packet *p = q->head; p; p = p->next) {
@@ -960,17 +1036,272 @@ static bool resume_cached_sub(struct demux_stream *ds, double ref_pts)
         if (p->pts + p->duration > now)
             covered = true;
     }
-    if (!covered)
+    // A backward seek can leave less than 10 s of preroll. In a silent
+    // interval, check the file cues before flushing the A/V queues to
+    // rediscover the gap. A missing or overlapping cue still needs refresh.
+    if (!covered && in->d_thread->desc == &demuxer_desc_matroska &&
+        in->seeking_in_progress == MP_NOPTS_VALUE &&
+        now <= q->range->seek_end)
+        covered = mpvtv_mkv_sub_gap(in->d_thread, ds->sh->demuxer_id,
+                                    now + ds->sh->seek_preroll);
+    if (reader)
+        *reader = first;
+    return covered;
+}
+
+static void resume_range_stream(struct demux_stream *ds)
+{
+    if (ds->retention && ds->queue->correct_pos) {
+        ds->queue->track_resuming = true;
+        ds->refreshing = false;
+    } else {
+        ds->refreshing = ds->selected;
+    }
+}
+
+""" + anchor)
+    change("""    ds->eof = false;
+    ds->refreshing = false;
+
+    // We still have""", """    if (ds->retention && ds->refreshing)
+        ds->queue->track_gap = true;
+    ds->eof = false;
+    ds->refreshing = false;
+
+    // We still have""")
+    change("""        if (!ds->selected)
+            clear_queue(range->streams[ds->index]);""", """        if (!ds->selected && !ds->retention)
+            clear_queue(range->streams[ds->index]);""")
+    change("    ds_clear_reader_state(ds, true);", """    ds_clear_reader_state(ds, true);
+    trim_passive_track(ds);""")
+
+    # Check selected tracks before the first destructive overlap search.
+    change("    // Try to find a join point, where packets obviously overlap.", """    for (int n = 0; n < in->num_streams; n++) {
+        struct demux_stream *ds = in->streams[n]->ds;
+        if (ds->retention && ds->selected &&
+            !track_joinable(current->streams[n], next->streams[n]))
+            goto failed; // keep reading sequentially, without flushing current
+    }
+
+    // Try to find a join point, where packets obviously overlap.""")
+    change("        if (!ds->global_correct_pos && !ds->global_correct_dts) {", """        if (ds->retention)
+            continue; // trim retained overlap only after A/V validation
+        if (!ds->global_correct_pos && !ds->global_correct_dts) {""")
+    change("        // First new packet that is appended to the current range.", """        if (ds->retention) {
+            if (!ds->selected && !track_joinable(q1, q2)) {
+                discard_passive_track(q1);
+                continue;
+            }
+            // Keep the left copy of every overlapping block. mpv's splice
+            // below transfers ownership, reader heads, offsets and indexes.
+            while (q2->head && q2->head->pos <= q1->last_pos)
+                remove_head_packet(q2);
+            if (!q2->head) {
+                resume_range_stream(ds);
+                continue; // preserve the left tail across a silent interval
+            }
+            if (!q1->head)
+                q1->seek_start = q2->seek_start;
+        }
+        // First new packet that is appended to the current range.""")
+    change("""        // For moving demuxer position.
+        ds->refreshing = ds->selected;""", """        // For moving demuxer position.
+        resume_range_stream(ds);
+        trim_passive_track(ds);""")
+    change("""            ds->refreshing = ds->selected;
+        }
+
+        MP_VERBOSE(in, "resuming demuxer""", """            resume_range_stream(ds);
+        }
+
+        MP_VERBOSE(in, "resuming demuxer""")
+    hit = '                MP_VERBOSE(in, "...using this range for in-cache seek.\\n");'
+    change(hit, """                bool usable = true;
+                for (int i = 0; i < r->num_streams; i++) {
+                    struct demux_queue *q = r->streams[i];
+                    if (!q->ds->retention || !q->ds->selected)
+                        continue;
+                    bool check = r != in->current_range ||
+                        (q->ds->type == STREAM_SUB && q->ds->retention != KEEP_TEXT);
+                    if (q->track_gap || q->sub_lost_end > pts ||
+                        (check && !track_coverage(q, pts, NULL))) {
+                        usable = false;
+                        break;
+                    }
+                }
+                if (!usable)
+                    continue;
+""" + hit)
+    change("        struct demux_packet *target = find_seek_target(queue, pts, flags);", """        if (ds->retention && !ds->selected)
+            continue;
+        struct demux_packet *target = find_seek_target(queue, pts, flags);
+        if (ds->retention && ds->type == STREAM_SUB &&
+            (ds->retention != KEEP_TEXT || range != in->current_range)) {
+            struct demux_packet *first;
+            if (track_coverage(queue, pts, &first))
+                target = first;
+        }""")
+
+    change("    // In case the cache was reduced in size.", """    // Apply live buffer reductions to idle tracks as well.
+    if (in->retained_tracks) {
+        for (int n = 0; n < in->num_streams; n++) {
+            struct demux_stream *ds = in->streams[n]->ds;
+            trim_passive_track(ds);
+        }
+    }
+
+    // In case the cache was reduced in size.""")
+    # The MKV reader consults this under the lock for each block and also
+    # when computing seek preroll. Do not change the latter or user seeks.
+    change("    r = stream->ds->selected;", """    struct demux_stream *ds = stream->ds;
+    // lavf also snapshots this in AVStream.discard until the next
+    // selection change. A temporary gap must not disable later ranges.
+    bool lavf = ds->in->d_thread->desc == &demuxer_desc_lavf;
+    r = ds->selected || (ds->retention && (lavf ||
+        (!ds->queue->track_gap && ds->in->seeking_in_progress == MP_NOPTS_VALUE)));""")
+    change("""        update_opts(demuxer);
+
+        demux_update(demuxer, MP_NOPTS_VALUE);""", """        update_opts(demuxer);
+
+        // A single seekable media file. Adaptive streams, external tracks,
+        // ordered timelines, live inputs and metadata probes stay unchanged.
+        const char *fmt = demuxer->filetype;
+        bool file_demux = desc == &demuxer_desc_matroska ||
+            (desc == &demuxer_desc_lavf && fmt && strcmp(fmt, "hls") &&
+             strcmp(fmt, "dash") && strcmp(fmt, "sdp"));
+        if (file_demux && demuxer->is_network && demuxer->seekable &&
+            !demuxer->partially_seekable && in->can_cache &&
+            in->seekable_cache && in->max_bytes_bw) {
+            int audio = 0;
+            bool video = false;
+            for (int n = 0; n < in->num_streams; n++) {
+                struct sh_stream *sh = in->streams[n];
+                audio += sh->type == STREAM_AUDIO;
+                video |= sh->type == STREAM_VIDEO && !sh->attached_picture && !sh->image;
+            }
+            for (int n = 0; video && n < in->num_streams &&
+                 in->retained_tracks < MP_ARRAY_SIZE(in->passive); n++) {
+                struct sh_stream *sh = in->streams[n];
+                struct demux_stream *ds = sh->ds;
+                const char *c = sh->codec->codec;
+                if (!c)
+                    continue;
+                if (sh->type == STREAM_AUDIO && audio > 1) {
+                    ds->retention = KEEP_AUDIO;
+                } else if (sh->type == STREAM_SUB) {
+                    if (!strcmp(c, "hdmv_pgs_subtitle"))
+                        ds->retention = KEEP_PGS;
+                    else if (!strcmp(c, "dvb_subtitle"))
+                        ds->retention = KEEP_DVB;
+                    else if (!strcmp(c, "dvd_subtitle") || !strcmp(c, "xsub"))
+                        ds->retention = KEEP_DVD;
+                    else if (!strcmp(c, "subrip") || !strcmp(c, "ass") ||
+                             !strcmp(c, "ssa") || !strcmp(c, "webvtt") ||
+                             !strcmp(c, "webvtt-webm") || !strcmp(c, "mov_text") ||
+                             !strcmp(c, "text")) {
+                        ds->retention = KEEP_TEXT;
+                        in->text_tracks++;
+                    } else {
+                        ds->retention = KEEP_STATEFUL;
+                    }
+                }
+                if (ds->retention)
+                    in->passive[in->retained_tracks++] = ds;
+            }
+        }
+
+        demux_update(demuxer, MP_NOPTS_VALUE);""")
+
+    # Add only to the cache. Don't advance demux_ts, signal a reader, write
+    # a disk cache file or touch the recorder on behalf of an inactive track.
+    change("""    in->after_seek = false;
+    in->after_seek_to_start = false;
+
+    double ts = dp->dts""", """    if (ds->retention && ds->type == STREAM_SUB)
+        dp->track_restart = bitmap_restart(ds, dp);
+
+    // Resuming at seek_end - 1 may repeat many cues or none. Unlike
+    // normal refresh, keep the first packet beyond the cached position.
+    if (ds->retention && ds->queue->track_resuming && !in->seeking) {
+        if (dp->pos >= 0 && dp->pos <= ds->queue->last_pos) {
+            talloc_free(dp);
+            return;
+        }
+        ds->queue->track_resuming = false;
+    }
+    if (ds->retention && !ds->selected) {
+        struct demux_queue *q = ds->queue;
+        size_t bytes = demux_packet_estimate_total_size(dp);
+        if (in->seeking || q->track_gap) {
+            talloc_free(dp);
+            return;
+        }
+        // Matroska laces can omit timestamps after the first audio frame.
+        bool untimed = dp->pts == MP_NOPTS_VALUE;
+        if ((untimed && (!q->tail || ds->type != STREAM_AUDIO)) ||
+            dp->pos < 0 || (q->tail && dp->pos <= q->last_pos) ||
+            !track_fits(q, bytes) || (!untimed && dp->pts < q->last_ts)) {
+            discard_passive_track(q);
+            talloc_free(dp);
+            return;
+        }
+        dp->cum_pos = q->tail_cum_pos;
+        q->tail_cum_pos += bytes;
+        in->total_bytes += bytes;
+        if (q->tail)
+            q->tail->next = dp;
+        else
+            q->head = dp;
+        q->tail = dp;
+        if (!untimed)
+            q->last_ts = dp->pts;
+        q->last_pos = dp->pos;
+        q->last_dts = dp->dts;
+        q->correct_dts = false; // use validated byte positions on resume
+        ds->global_correct_dts = false;
+        adjust_seek_range_on_packet(ds, dp);
+        if (!track_fits(q, 0)) // index growth is charged to the same budget
+            discard_passive_track(q);
+        else
+            prune_old_packets(in);
+        return;
+    }
+
+    in->after_seek = false;
+    in->after_seek_to_start = false;
+
+    double ts = dp->dts""")
+
+    anchor = "// Called locked.\nstatic void refresh_track("
+    change(anchor, """// Undo the subtitle preroll offset in player/loadfile.c. A range
+// resume seeks the input to the tail, leaving its cached prefix valid.
+static bool resume_cached_track(struct demux_stream *ds, double ref_pts)
+{
+    struct demux_internal *in = ds->in;
+    struct demux_queue *q = ds->queue;
+    if (!ds->retention || !track_fits(q, 0) ||
+        ((in->seeking || in->after_seek) && !q->track_resuming) ||
+        (ds->eager && ds->type != STREAM_AUDIO) || ref_pts == MP_NOPTS_VALUE ||
+        q->range->seek_start == MP_NOPTS_VALUE)
+        return false;
+
+    struct demux_packet *first;
+    bool audio = ds->type == STREAM_AUDIO;
+    if (audio ? !audio_coverage(q, ref_pts, &first)
+              : !track_coverage(q, ref_pts + 10.0, &first))
         return false;
     ds->reader_head = first;
     ds->base_ts = first ? first->pts : MP_NOPTS_VALUE;
-    MP_VERBOSE(in, "using cached subtitle track %d\\n", ds->index);
+    MP_VERBOSE(in, "using cached %s track %d\\n", audio ? "audio" : "subtitle", ds->index);
     return true;
 }
 
 """ + anchor)
-    change("    if (in->back_demuxing)\n        ds->back_seek_pos = ref_pts;", """    if (resume_cached_sub(ds, ref_pts))
+    change("    if (in->back_demuxing)\n        ds->back_seek_pos = ref_pts;", """    if (resume_cached_track(ds, ref_pts))
         return;
+    if (ds->retention)
+        MP_VERBOSE(in, "track %d cache miss (gap=%d, pruned=%d, seek=%d)\\n",
+                   ds->index, ds->queue->track_gap, ds->queue->sub_pruned, in->seeking);
 
     if (in->back_demuxing)
         ds->back_seek_pos = ref_pts;""")
@@ -1017,7 +1348,20 @@ def expected(source):
     ao_sl = b"/* Modified 2026-12-29 by kvelzer for mpvTV: reject SPDIF passthrough in OpenSL ES. */\n" + replace_once(originals["audio/out/ao_opensles.c"], OPENSLES_OLD, OPENSLES_NEW, "audio/out/ao_opensles.c:init")
 
     patched = {
-        "demux/demux.c": patch_subtitle_cache(originals["demux/demux.c"]),
+        "demux/packet.h": (
+            b"/* Modified 2026-12-30 by kvelzer for mpvTV: remember bitmap restart points. */\n"
+            + replace_once(originals["demux/packet.h"], "    bool back_restart : 1;",
+                           """    bool track_restart : 1; // valid even after payload moves to disk
+    bool back_restart : 1;""", "demux/packet.h: restart marker")),
+        "demux/demux.h": (
+            b"/* Modified 2026-12-30 by kvelzer for mpvTV: declare subtitle gap lookup. */\n"
+            + replace_once(originals["demux/demux.h"],
+                           "bool demux_stream_is_selected(struct sh_stream *stream);",
+                           """bool demux_stream_is_selected(struct sh_stream *stream);
+bool mpvtv_mkv_sub_gap(struct demuxer *demuxer, int track, double now);""",
+                           "demux/demux.h: cue lookup")),
+        "demux/demux_mkv.c": patch_mkv_gap(originals["demux/demux_mkv.c"]),
+        "demux/demux.c": patch_track_cache(originals["demux/demux.c"]),
         "video/out/vo_mediacodec_embed.c": vo_embed,
         "video/out/vo.c": vo_c,
         "audio/out/ao_audiotrack.c": ao_at,
