@@ -77,12 +77,23 @@ public final class RemoteSubtitle {
                     java.net.URL next = new java.net.URL(url, loc);
                     if (!"http".equalsIgnoreCase(next.getProtocol()) && !"https".equalsIgnoreCase(next.getProtocol()))
                         throw new IOException("Unsupported subtitle redirect scheme");
+                    if ("https".equalsIgnoreCase(url.getProtocol()) && !"https".equalsIgnoreCase(next.getProtocol()))
+                        throw new IOException("Subtitle redirect downgraded HTTPS");
                     current = next.toString();
                     continue;
                 }
                 if (code < 200 || code >= 300) {
                     conn.disconnect();
                     throw new IOException("Subtitle HTTP error " + code);
+                }
+                String contentLen = conn.getHeaderField("Content-Length");
+                if (contentLen != null) {
+                    try {
+                        if (Long.parseLong(contentLen.trim()) > limit) {
+                            conn.disconnect();
+                            throw new IOException("Remote subtitle exceeds size limit");
+                        }
+                    } catch (NumberFormatException ignored) { }
                 }
                 final InputStream raw = conn.getInputStream();
                 cancellation.check();

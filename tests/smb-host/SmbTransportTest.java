@@ -1410,6 +1410,53 @@ public final class SmbTransportTest {
     }
   }
 
+  // ---- Test 17: Atomic startForShareIfCurrent proxy ownership race & hasActiveProxyForUrl ----
+  private static void testStartForShareIfCurrentRaceAndHasActiveProxy() throws Exception {
+    VirtualFile vf = new VirtualFile(65536L, 83);
+    try (FakeSmb2Server srv = new FakeSmb2Server(0x0302, 64 * 1024, false, "", "", "")) {
+      srv.putFile("live.mkv", vf);
+      NetworkShareStore.Share share = guestShare(srv.port());
+
+      try (SmbStreamProxy proxyB = SmbStreamProxy.startForShare(share, "LAB")) {
+        String urlB = proxyB.register("live.mkv", "live.mkv");
+        check(SmbStreamProxy.hasActiveProxyForUrl(urlB),
+            "hasActiveProxyForUrl matches active loopback proxy URL");
+        check(!SmbStreamProxy.hasActiveProxyForUrl("http://127.0.0.1:9999/other/0/a.mkv"),
+            "hasActiveProxyForUrl rejects non-active loopback port");
+        check(!SmbStreamProxy.hasActiveProxyForUrl("https://example.com/a.mkv"),
+            "hasActiveProxyForUrl rejects remote HTTPS URL");
+
+        // 17a. Pre-flight superseded worker (guard returns false immediately) MUST NOT kill proxyB
+        SmbStreamProxy stale1 = SmbStreamProxy.startForShareIfCurrent(share, "LAB", () -> false);
+        check(stale1 == null, "Pre-flight superseded startForShareIfCurrent returned null");
+        check(SmbStreamProxy.hasActiveProxyForUrl(urlB), "Live proxyB still active after stale pre-flight");
+        HttpRes r1 = httpReq("GET", urlB, "bytes=0-1023");
+        check(r1.code == 206 && r1.body.length == 1024, "Live proxyB still serves HTTP 206");
+
+        // 17b. Mid-creation supersession: guard returns true on check #1 (pre-create) and false on check #2 (under lock)
+        AtomicInteger calls = new AtomicInteger();
+        SmbStreamProxy stale2 = SmbStreamProxy.startForShareIfCurrent(share, "LAB",
+            () -> calls.incrementAndGet() == 1);
+        check(stale2 == null && calls.get() == 2,
+            "Mid-creation superseded startForShareIfCurrent checked guard twice and returned null");
+        check(SmbStreamProxy.hasActiveProxyForUrl(urlB),
+            "Live proxyB remained active and was NOT closed by mid-creation superseded worker");
+        HttpRes r2 = httpReq("GET", urlB, "bytes=1024-2047");
+        check(r2.code == 206 && r2.body.length == 1024, "Live proxyB still serves HTTP 206 after mid-creation race");
+
+        // 17c. Current worker (guard stays true) atomically replaces proxyB with proxyC
+        try (SmbStreamProxy proxyC = SmbStreamProxy.startForShareIfCurrent(share, "LAB", () -> true)) {
+          check(proxyC != null, "Current startForShareIfCurrent activated proxyC");
+          String urlC = proxyC.register("live.mkv", "live.mkv");
+          check(SmbStreamProxy.hasActiveProxyForUrl(urlC) && !SmbStreamProxy.hasActiveProxyForUrl(urlB),
+              "proxyC atomically replaced proxyB as active proxy");
+          HttpRes r3 = httpReq("GET", urlC, "bytes=0-1023");
+          check(r3.code == 206 && r3.body.length == 1024, "New proxyC serves HTTP 206");
+        }
+      }
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     testHttpRangesAndMethods();
     testShortAfterLongAndMalformedPacket();
@@ -1427,6 +1474,7 @@ public final class SmbTransportTest {
     testMalformedControlAndOversizedRead();
     testStalledClosePromptHttpEofAndBoundedWorker();
     testSignedAllocAndTokenHelpers();
+    testStartForShareIfCurrentRaceAndHasActiveProxy();
     SmbStreamProxy.stopActive();
     System.out.println("SmbTransportTest PASS (" + passed + " checks)");
   }

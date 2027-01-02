@@ -380,10 +380,31 @@ public final class SmbStreamProxy implements Closeable {
     }
   }
 
+  /** Guard checked atomically under SmbStreamProxy.class before replacing any live proxy. */
+  public interface LaunchGuard {
+    boolean isCurrent();
+  }
+
   public static synchronized SmbStreamProxy startForShare(
       final NetworkShareStore.Share share, final String shareName) throws IOException {
+    return startForShareIfCurrent(share, shareName, null);
+  }
+
+  /**
+   * Atomically verify guard before creating and again before replacing any live proxy,
+   * preventing a superseded worker from closing or displacing a newer live proxy.
+   * Returns null if guard is no longer current.
+   */
+  public static synchronized SmbStreamProxy startForShareIfCurrent(
+      final NetworkShareStore.Share share, final String shareName, LaunchGuard guard) throws IOException {
+    if (guard != null && !guard.isCurrent()) return null;
+    SmbStreamProxy created = createForShare(share, shareName, DEFAULT_IDLE_SMB_TTL_MS);
+    if (guard != null && !guard.isCurrent()) {
+      created.close();
+      return null;
+    }
     stopActive();
-    active = createForShare(share, shareName, DEFAULT_IDLE_SMB_TTL_MS);
+    active = created;
     return active;
   }
 

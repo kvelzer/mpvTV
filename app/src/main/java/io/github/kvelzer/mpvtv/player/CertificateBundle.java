@@ -12,11 +12,13 @@ import java.util.Arrays;
 public final class CertificateBundle {
   private static final String BUNDLE_NAME = "system-trust-v1.pem";
   private static final String META_NAME = "system-trust-v1.meta";
-  private static File cached;
+  private static volatile File cached;
 
   private CertificateBundle() {}
 
   public static void warmAsync(Context context) {
+    File ready = cached;
+    if (ready != null && ready.isFile()) return;
     final Context app = context.getApplicationContext();
     Thread thread = new Thread(() -> {
       try {
@@ -28,59 +30,80 @@ public final class CertificateBundle {
     thread.start();
   }
 
-  public static synchronized File system(Context context) throws IOException {
-    if (cached != null && cached.isFile())
-      return cached;
-    File cacheDir = context.getCacheDir();
+  public static File system(Context context) throws IOException {
+    File ready = cached;
+    if (ready != null && ready.isFile())
+      return ready;
+    synchronized (CertificateBundle.class) {
+      ready = cached;
+      if (ready != null && ready.isFile())
+        return ready;
+      File target = assemble(
+          context.getCacheDir(),
+          new File[] {
+              new File("/apex/com.android.conscrypt/cacerts"),
+              new File("/system/etc/security/cacerts")
+          },
+          new File("/data/misc/user/0/cacerts-added"));
+      cached = target;
+      return target;
+    }
+  }
+
+  /**
+   * Assemble or reuse the PEM trust bundle from readable system/user certificate directories.
+   * Exposed for deterministic host regression testing with synthetic certificate fixtures.
+   */
+  public static File assemble(File cacheDir, File[] systemDirectories, File userCertDir)
+      throws IOException {
     File target = new File(cacheDir, BUNDLE_NAME);
     File meta = new File(cacheDir, META_NAME);
-    File[] directories = {
-        new File("/apex/com.android.conscrypt/cacerts"), new File("/system/etc/security/cacerts")};
     File chosenDir = null;
     File[] chosenCerts = null;
     String fingerprint = null;
-    for (File directory : directories) {
-      File[] certificates = directory.listFiles();
-      if (certificates == null || certificates.length == 0)
-        continue;
-      chosenDir = directory;
-      chosenCerts = certificates;
-      fingerprint = directory.getAbsolutePath() + "\n" + directory.lastModified() + "\n" + certificates.length;
-      break;
+    if (systemDirectories != null) {
+      for (File directory : systemDirectories) {
+        File[] certificates = directory == null ? null : directory.listFiles();
+        if (certificates == null || certificates.length == 0)
+          continue;
+        chosenDir = directory;
+        chosenCerts = certificates;
+        fingerprint = directory.getAbsolutePath() + "\n" + directory.lastModified() + "\n" + certificates.length;
+        break;
+      }
     }
-    File userCertDir = new File("/data/misc/user/0/cacerts-added");
-    File[] userCerts = userCertDir.isDirectory() ? userCertDir.listFiles() : null;
+    File[] userCerts = (userCertDir != null && userCertDir.isDirectory()) ? userCertDir.listFiles() : null;
     if (fingerprint != null && userCerts != null && userCerts.length > 0) {
       fingerprint += "\n" + userCertDir.lastModified() + "\n" + userCerts.length;
     }
     if (chosenDir != null && target.isFile() && target.length() > 0 && meta.isFile()) {
       String recorded = readAscii(meta);
       if (fingerprint.equals(recorded)) {
-        cached = target;
         return target;
       }
     }
-    ByteArrayOutputStream bundle = new ByteArrayOutputStream();
+    ByteArrayOutputStream bundle = new ByteArrayOutputStream(65536);
+    ByteArrayOutputStream certBuf = new ByteArrayOutputStream(4096);
+    byte[] ioBuf = new byte[4096];
     for (File[] group : new File[][] {chosenCerts, userCerts}) {
       if (group == null) continue;
       Arrays.sort(group);
       for (File certificate : group) {
         if (!certificate.isFile())
           continue;
-        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        certBuf.reset();
         try (InputStream input = new FileInputStream(certificate)) {
-          byte[] buffer = new byte[4096];
           int count;
-          while ((count = input.read(buffer)) >= 0) {
-            if (bytes.size() + count > 65536)
+          while ((count = input.read(ioBuf)) >= 0) {
+            if (certBuf.size() + count > 65536)
               throw new IOException("System certificate exceeds size limit");
-            bytes.write(buffer, 0, count);
+            certBuf.write(ioBuf, 0, count);
           }
         } catch (IOException unreadable) {
           if (group == userCerts) continue;
           throw unreadable;
         }
-        String pem = new String(bytes.toByteArray(), StandardCharsets.US_ASCII);
+        String pem = certBuf.toString("US-ASCII");
         int begin = pem.indexOf("-----BEGIN CERTIFICATE-----");
         int end = pem.indexOf("-----END CERTIFICATE-----", Math.max(0, begin));
         if (begin < 0 || end < 0)
@@ -117,7 +140,6 @@ public final class CertificateBundle {
     } finally {
       if (!replaced || temp.exists()) temp.delete();
     }
-    cached = target;
     return target;
   }
 

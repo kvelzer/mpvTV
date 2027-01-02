@@ -20,8 +20,9 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicReference;
+import io.github.kvelzer.mpvtv.core.Cancellation;
+import io.github.kvelzer.mpvtv.core.NetworkBrowseCoordinator;
 import io.github.kvelzer.mpvtv.core.NetworkShareStore;
 import io.github.kvelzer.mpvtv.core.Smb2Client;
 import io.github.kvelzer.mpvtv.core.SubtitleRepository;
@@ -30,11 +31,7 @@ import io.github.kvelzer.mpvtv.player.SmbStreamProxy;
 
 /** D-pad and touch browser for user-configured SMB (v2/v3) and WebDAV network shares. */
 public final class NetworkSharesUi {
-  private static final ExecutorService WORKER = Executors.newSingleThreadExecutor(r -> {
-    Thread t = new Thread(r, "mpvtv-network-shares");
-    t.setDaemon(true);
-    return t;
-  });
+  private static final NetworkBrowseCoordinator COORDINATOR = new NetworkBrowseCoordinator();
 
   private NetworkSharesUi() {}
 
@@ -202,7 +199,7 @@ public final class NetworkSharesUi {
     }
   }
 
-  private static AlertDialog showLoading(Activity activity, String message) {
+  private static AlertDialog showLoading(Activity activity, String message, final Runnable onCancel) {
     LinearLayout panel = new LinearLayout(activity);
     panel.setOrientation(LinearLayout.HORIZONTAL);
     panel.setGravity(Gravity.CENTER_VERTICAL);
@@ -213,23 +210,48 @@ public final class NetworkSharesUi {
     tv.setPadding(Ui.dp(activity, 16), 0, 0, 0);
     panel.addView(tv);
     AlertDialog d = new AlertDialog.Builder(activity).setView(panel).setCancelable(true).create();
+    if (onCancel != null) {
+      d.setOnCancelListener(dialog -> onCancel.run());
+    }
     d.show();
     return d;
   }
 
+  private static void dismissProgress(final Activity activity, final AlertDialog progress) {
+    activity.runOnUiThread(() -> {
+      if (progress.isShowing()) progress.dismiss();
+    });
+  }
+
   private static void browseSmbShares(final Activity activity, final SharedPreferences prefs,
                                       final NetworkShareStore.Share share) {
-    final AlertDialog progress = showLoading(activity, "Connecting to " + share.host + "…");
-    WORKER.execute(() -> {
+    final Smb2Client.CancelToken cancelToken = new Smb2Client.CancelToken();
+    final AtomicReference<Smb2Client> activeClient = new AtomicReference<>();
+    final NetworkBrowseCoordinator.BrowseHandle handle = COORDINATOR.begin(new Runnable() {
+      @Override public void run() {
+        cancelToken.cancel();
+        Smb2Client c = activeClient.get();
+        if (c != null) c.abort();
+      }
+    });
+    final AlertDialog progress = showLoading(activity, "Connecting to " + share.host + "…",
+        handle::cancelByDialog);
+    COORDINATOR.submit(handle, () -> {
       try {
+        if (!handle.isCurrent()) { dismissProgress(activity, progress); return; }
         List<Smb2Client.Entry> found;
-        try (Smb2Client client = Smb2Client.connect(share)) {
+        try (Smb2Client client = Smb2Client.connect(share, cancelToken)) {
+          activeClient.set(client);
+          if (!handle.isCurrent()) { client.abort(); dismissProgress(activity, progress); return; }
           found = client.listShares();
+        } finally {
+          activeClient.set(null);
         }
+        if (!handle.isCurrent()) { dismissProgress(activity, progress); return; }
         final List<Smb2Client.Entry> shares = found;
         activity.runOnUiThread(() -> {
           if (progress.isShowing()) progress.dismiss();
-          if (activity.isFinishing() || activity.isDestroyed()) return;
+          if (!handle.isCurrent() || activity.isFinishing() || activity.isDestroyed()) return;
           if (shares.isEmpty()) {
             Ui.message(activity, "No visible SMB shares found on " + share.host + ". Edit the share to enter a share name directly.");
             show(activity, prefs);
@@ -248,10 +270,11 @@ public final class NetworkSharesUi {
               .show();
         });
       } catch (Exception ex) {
+        if (!handle.isCurrent()) { dismissProgress(activity, progress); return; }
         final String msg = ex.getMessage() == null ? "SMB connection failed" : ex.getMessage();
         activity.runOnUiThread(() -> {
           if (progress.isShowing()) progress.dismiss();
-          if (activity.isFinishing() || activity.isDestroyed()) return;
+          if (!handle.isCurrent() || activity.isFinishing() || activity.isDestroyed()) return;
           new AlertDialog.Builder(activity)
               .setTitle("SMB error")
               .setMessage(msg)
@@ -260,19 +283,39 @@ public final class NetworkSharesUi {
               .show();
         });
       }
-    });
+    }, () -> {
+      if (progress.isShowing()) progress.dismiss();
+      if (!activity.isFinishing() && !activity.isDestroyed())
+        Ui.message(activity, "Too many pending share requests");
+    }, () -> dismissProgress(activity, progress));
   }
 
   private static void browseSmbFolder(final Activity activity, final SharedPreferences prefs,
                                       final NetworkShareStore.Share share, final String shareName,
                                       final String subPath, final boolean canGoToShareList) {
-    final AlertDialog progress = showLoading(activity, "Loading " + (subPath.isEmpty() ? shareName : subPath) + "…");
-    WORKER.execute(() -> {
+    final Smb2Client.CancelToken cancelToken = new Smb2Client.CancelToken();
+    final AtomicReference<Smb2Client> activeClient = new AtomicReference<>();
+    final NetworkBrowseCoordinator.BrowseHandle handle = COORDINATOR.begin(new Runnable() {
+      @Override public void run() {
+        cancelToken.cancel();
+        Smb2Client c = activeClient.get();
+        if (c != null) c.abort();
+      }
+    });
+    final AlertDialog progress = showLoading(activity, "Loading " + (subPath.isEmpty() ? shareName : subPath) + "…",
+        handle::cancelByDialog);
+    COORDINATOR.submit(handle, () -> {
       try {
+        if (!handle.isCurrent()) { dismissProgress(activity, progress); return; }
         List<Smb2Client.Entry> entries;
-        try (Smb2Client client = Smb2Client.connect(share)) {
+        try (Smb2Client client = Smb2Client.connect(share, cancelToken)) {
+          activeClient.set(client);
+          if (!handle.isCurrent()) { client.abort(); dismissProgress(activity, progress); return; }
           entries = client.listDirectory(shareName, subPath);
+        } finally {
+          activeClient.set(null);
         }
+        if (!handle.isCurrent()) { dismissProgress(activity, progress); return; }
         final List<Smb2Client.Entry> all = entries;
         final List<Smb2Client.Entry> visible = new ArrayList<>();
         for (Smb2Client.Entry e : all) {
@@ -281,7 +324,7 @@ public final class NetworkSharesUi {
         }
         activity.runOnUiThread(() -> {
           if (progress.isShowing()) progress.dismiss();
-          if (activity.isFinishing() || activity.isDestroyed()) return;
+          if (!handle.isCurrent() || activity.isFinishing() || activity.isDestroyed()) return;
           String[] labels = new String[visible.size() + 1];
           labels[0] = subPath.isEmpty() ? (canGoToShareList ? "⬆ .. (Shares)" : "⬆ .. (Servers)") : "⬆ ..";
           for (int i = 0; i < visible.size(); i++) {
@@ -314,10 +357,11 @@ public final class NetworkSharesUi {
               .show();
         });
       } catch (Exception ex) {
+        if (!handle.isCurrent()) { dismissProgress(activity, progress); return; }
         final String msg = ex.getMessage() == null ? "SMB error" : ex.getMessage();
         activity.runOnUiThread(() -> {
           if (progress.isShowing()) progress.dismiss();
-          if (activity.isFinishing() || activity.isDestroyed()) return;
+          if (!handle.isCurrent() || activity.isFinishing() || activity.isDestroyed()) return;
           new AlertDialog.Builder(activity)
               .setTitle("SMB error")
               .setMessage(msg)
@@ -326,18 +370,33 @@ public final class NetworkSharesUi {
               .show();
         });
       }
-    });
+    }, () -> {
+      if (progress.isShowing()) progress.dismiss();
+      if (!activity.isFinishing() && !activity.isDestroyed())
+        Ui.message(activity, "Too many pending share requests");
+    }, () -> dismissProgress(activity, progress));
   }
 
   private static void playSmbFile(final Activity activity, final NetworkShareStore.Share share,
                                   final String shareName, final Smb2Client.Entry file,
                                   final List<Smb2Client.Entry> siblings) {
-    final AlertDialog progress = showLoading(activity, "Opening " + file.name + "…");
-    WORKER.execute(() -> {
-      if (activity.isFinishing() || activity.isDestroyed()) return;
+    final NetworkBrowseCoordinator.BrowseHandle handle = COORDINATOR.begin(null);
+    final AlertDialog progress = showLoading(activity, "Opening " + file.name + "…",
+        handle::cancelByDialog);
+    COORDINATOR.submit(handle, () -> {
+      if (!handle.isCurrent() || activity.isFinishing() || activity.isDestroyed()) {
+        dismissProgress(activity, progress);
+        return;
+      }
       SmbStreamProxy createdProxy = null;
       try {
-        final SmbStreamProxy proxy = SmbStreamProxy.startForShare(share, shareName);
+        final SmbStreamProxy proxy = SmbStreamProxy.startForShareIfCurrent(
+            share, shareName,
+            () -> handle.isCurrent() && !activity.isFinishing() && !activity.isDestroyed());
+        if (proxy == null) {
+          dismissProgress(activity, progress);
+          return;
+        }
         createdProxy = proxy;
         String videoUrl = proxy.register(file.path, file.name);
         ArrayList<String> subUrls = new ArrayList<>();
@@ -355,7 +414,7 @@ public final class NetworkSharesUi {
         if (!subUrls.isEmpty()) intent.putExtra("subs", subUrls.toArray(new String[0]));
         activity.runOnUiThread(() -> {
           if (progress.isShowing()) progress.dismiss();
-          if (!activity.isFinishing() && !activity.isDestroyed()) {
+          if (handle.isCurrent() && !activity.isFinishing() && !activity.isDestroyed()) {
             try {
               activity.startActivity(intent);
             } catch (RuntimeException ex) {
@@ -368,22 +427,33 @@ public final class NetworkSharesUi {
         });
       } catch (Exception ex) {
         if (createdProxy != null) SmbStreamProxy.stopIfActive(createdProxy);
+        if (!handle.isCurrent()) { dismissProgress(activity, progress); return; }
         final String msg = ex.getMessage() == null ? "Could not open SMB file" : ex.getMessage();
         activity.runOnUiThread(() -> {
           if (progress.isShowing()) progress.dismiss();
-          if (!activity.isFinishing() && !activity.isDestroyed()) Ui.message(activity, msg);
+          if (handle.isCurrent() && !activity.isFinishing() && !activity.isDestroyed())
+            Ui.message(activity, msg);
         });
       }
-    });
+    }, () -> {
+      if (progress.isShowing()) progress.dismiss();
+      if (!activity.isFinishing() && !activity.isDestroyed())
+        Ui.message(activity, "Too many pending share requests");
+    }, () -> dismissProgress(activity, progress));
   }
 
   private static void browseWebDav(final Activity activity, final SharedPreferences prefs,
                                    final NetworkShareStore.Share share, final String dirUrl,
                                    final String title, final ArrayDeque<String> parentStack) {
-    final AlertDialog progress = showLoading(activity, "Loading " + title + "…");
-    WORKER.execute(() -> {
+    final Cancellation cancellation = new Cancellation();
+    final NetworkBrowseCoordinator.BrowseHandle handle = COORDINATOR.begin(cancellation::cancel);
+    final AlertDialog progress = showLoading(activity, "Loading " + title + "…",
+        handle::cancelByDialog);
+    COORDINATOR.submit(handle, () -> {
       try {
-        final List<WebDavClient.Entry> all = WebDavClient.list(dirUrl, share.username, share.password);
+        if (!handle.isCurrent()) { dismissProgress(activity, progress); return; }
+        final List<WebDavClient.Entry> all = WebDavClient.list(share, dirUrl, cancellation);
+        if (!handle.isCurrent()) { dismissProgress(activity, progress); return; }
         final List<WebDavClient.Entry> visible = new ArrayList<>();
         for (WebDavClient.Entry e : all) {
           if (e.name.startsWith(".")) continue;
@@ -391,7 +461,7 @@ public final class NetworkSharesUi {
         }
         activity.runOnUiThread(() -> {
           if (progress.isShowing()) progress.dismiss();
-          if (activity.isFinishing() || activity.isDestroyed()) return;
+          if (!handle.isCurrent() || activity.isFinishing() || activity.isDestroyed()) return;
           String[] labels = new String[visible.size() + 1];
           labels[0] = parentStack.isEmpty() ? "⬆ .. (Servers)" : "⬆ ..";
           for (int i = 0; i < visible.size(); i++) {
@@ -424,10 +494,11 @@ public final class NetworkSharesUi {
               .show();
         });
       } catch (Exception ex) {
+        if (!handle.isCurrent()) { dismissProgress(activity, progress); return; }
         final String msg = ex.getMessage() == null ? "WebDAV error" : ex.getMessage();
         activity.runOnUiThread(() -> {
           if (progress.isShowing()) progress.dismiss();
-          if (activity.isFinishing() || activity.isDestroyed()) return;
+          if (!handle.isCurrent() || activity.isFinishing() || activity.isDestroyed()) return;
           new AlertDialog.Builder(activity)
               .setTitle("WebDAV error")
               .setMessage(msg)
@@ -436,7 +507,11 @@ public final class NetworkSharesUi {
               .show();
         });
       }
-    });
+    }, () -> {
+      if (progress.isShowing()) progress.dismiss();
+      if (!activity.isFinishing() && !activity.isDestroyed())
+        Ui.message(activity, "Too many pending share requests");
+    }, () -> dismissProgress(activity, progress));
   }
 
   private static void playWebDavFile(Activity activity, NetworkShareStore.Share share,
@@ -446,7 +521,7 @@ public final class NetworkSharesUi {
         .setData(Uri.parse(file.url))
         .putExtra("title", file.name)
         .putExtra("decoder", "Auto");
-    String[] headers = WebDavClient.playbackHeaders(share);
+    String[] headers = WebDavClient.playbackHeaders(share, file.url);
     if (headers != null) intent.putExtra("headers", headers);
     // RemoteSubtitle fetches sidecar HTTP URLs without custom auth headers; attach only for open WebDAV shares.
     if (headers == null) {

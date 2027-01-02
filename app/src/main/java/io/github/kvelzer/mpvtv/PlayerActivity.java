@@ -4636,21 +4636,9 @@ public final class PlayerActivity extends Activity
     seekPlayback(target);
     showHud("+" + secs + "s · " + Ui.time(target));
   }
-  private String buildPropertiesText() {
-    StringBuilder sb = new StringBuilder();
-    sb.append(secureUri ? "(Protected URI)" : NetworkRequest.scrubForStorage(uri.toString()));
-    sb.append("\nDuration: ").append(Ui.time(engine.duration()));
-    sb.append("\nDecoder: ").append(decoderDisplayLabel());
-    if (engine instanceof MpvEngine && engine.isReady()) {
-      sb.append("\n\n").append(((MpvEngine) engine).streamInfo(networkSource));
-    } else if (engine.width() > 0 && engine.height() > 0) {
-      sb.append("\nResolution: ").append(engine.width()).append(" × ").append(engine.height());
-    }
-    return sb.toString();
-  }
   private void showPropertiesDialog() {
     if (engine == null || destroyed) return;
-    final TextView body = Ui.text(this, buildPropertiesText(), 13, Ui.dialogTextColor(this));
+    final TextView body = Ui.text(this, "Loading stream properties…", 13, Ui.dialogTextColor(this));
     body.setTypeface(android.graphics.Typeface.MONOSPACE);
     int pad = Ui.dp(this, 20);
     body.setPadding(pad, Ui.dp(this, 12), pad, Ui.dp(this, 8));
@@ -4665,14 +4653,69 @@ public final class PlayerActivity extends Activity
     if (networkSource && engine instanceof MpvEngine && engine.isReady()) {
       propsBuilder.setNegativeButton("Buffer", (d, w) -> streamBufferDialog());
     }
-    AlertDialog dialog = propsBuilder.create();
+    final AlertDialog dialog = propsBuilder.create();
+    final java.util.concurrent.atomic.AtomicInteger propGen = new java.util.concurrent.atomic.AtomicInteger(0);
+    final java.util.concurrent.atomic.AtomicBoolean dismissed = new java.util.concurrent.atomic.AtomicBoolean(false);
+    final Runnable loadProps = new Runnable() {
+      @Override public void run() {
+        if (destroyed || dismissed.get() || engine == null) return;
+        final int gen = propGen.incrementAndGet();
+        final MediaEngine activeEngine = engine;
+        final long expectedLoadGen = (activeEngine instanceof MpvEngine)
+            ? ((MpvEngine) activeEngine).loadGeneration() : -1L;
+        final boolean isNet = networkSource;
+        final String displayUri = secureUri ? "(Protected URI)" : NetworkRequest.scrubForStorage(uri.toString());
+        final String activeDecoder = decoder;
+        try {
+          workers.execute(() -> {
+            if (destroyed || dismissed.get() || propGen.get() != gen) return;
+            String text;
+            try {
+              String decLabel = activeDecoder;
+              if ("Auto".equals(activeDecoder) && activeEngine.isReady()) {
+                String active = activeEngine instanceof MpvEngine ? ((MpvEngine) activeEngine).activeDecoderMode() : "HW";
+                if (active != null) decLabel = "Auto (" + active + ")";
+              }
+              StringBuilder sb = new StringBuilder();
+              sb.append(displayUri);
+              sb.append("\nDuration: ").append(Ui.time(activeEngine.duration()));
+              sb.append("\nDecoder: ").append(decLabel);
+              if (activeEngine instanceof MpvEngine && activeEngine.isReady()) {
+                sb.append("\n\n").append(((MpvEngine) activeEngine).streamInfo(isNet));
+              } else if (activeEngine.width() > 0 && activeEngine.height() > 0) {
+                sb.append("\nResolution: ").append(activeEngine.width()).append(" × ").append(activeEngine.height());
+              }
+              text = sb.toString();
+            } catch (Throwable ex) {
+              text = "Stream properties unavailable.";
+            }
+            final String resolved = text;
+            runOnUiThread(() -> {
+              if (!destroyed && !dismissed.get() && dialog.isShowing()
+                  && propGen.get() == gen && engine == activeEngine
+                  && (expectedLoadGen < 0L
+                      || (engine instanceof MpvEngine && ((MpvEngine) engine).loadGeneration() == expectedLoadGen))) {
+                body.setText(resolved);
+              }
+            });
+          });
+        } catch (java.util.concurrent.RejectedExecutionException rejected) {
+          if (!destroyed && !dismissed.get() && dialog.isShowing() && propGen.get() == gen) {
+            body.setText("Stream properties unavailable.");
+          }
+        }
+      }
+    };
+    dialog.setOnDismissListener(d -> {
+      dismissed.set(true);
+      propGen.incrementAndGet();
+    });
     dialog.setOnShowListener(d -> {
       Button refresh = dialog.getButton(AlertDialog.BUTTON_NEUTRAL);
       if (refresh != null) {
-        refresh.setOnClickListener(v -> {
-          if (!destroyed && engine != null) body.setText(buildPropertiesText());
-        });
+        refresh.setOnClickListener(v -> loadProps.run());
       }
+      loadProps.run();
     });
     dialog.show();
   }

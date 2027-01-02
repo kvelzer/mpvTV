@@ -35,6 +35,7 @@ suites=(
   tests/directory-plan/run.sh
   tests/folder-delete-planner/run.sh
   tests/http-origin/run.sh
+  tests/http-webdav-host/run.sh
   tests/metadata-sort/run.sh
   tests/native-build-hygiene/run.sh
   tests/native-clock/run.sh

@@ -1080,7 +1080,10 @@ public final class MpvEngine implements MediaEngine {
     boolean isHttp = "http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme);
     boolean isNet = scheme != null && !"file".equalsIgnoreCase(scheme)
         && !"content".equalsIgnoreCase(scheme) && !"android.resource".equalsIgnoreCase(scheme);
-    if (isHttp || isNet) {
+    boolean needsTlsBundle = "https".equalsIgnoreCase(scheme)
+        || "rtmps".equalsIgnoreCase(scheme)
+        || ("http".equalsIgnoreCase(scheme) && !SmbStreamProxy.hasActiveProxyForUrl(uri.toString()));
+    if (needsTlsBundle) {
       try {
         set("tls-ca-file", CertificateBundle.system(context).getAbsolutePath());
       } catch (java.io.IOException ex) {
