@@ -35,7 +35,12 @@ def test_toolchain_fingerprint_invalidation():
             'cc2', 'cxx1', 'ini1', 'cmake1', '-O2 -fPIC', ['-mfloat-abi=softfp', '-mfpu=neon'],
             ['-ffunction-sections', '-fdata-sections'], 'clang 21',
         )
-        assert fp1 != fp2
+        fp3 = build_engine.compute_toolchain_fingerprint(
+            'cc1', 'cxx1', 'ini1', 'cmake1', '-O2 -fPIC', ['-mfloat-abi=softfp', '-mfpu=neon'],
+            ['-ffunction-sections', '-fdata-sections'], 'clang 21',
+            cross_thumb_ini_text='thumb-ini', thumb_components=['mpv'], ffmpeg_thumb_subdirs=['libavformat'],
+        )
+        assert fp1 != fp2 and fp1 != fp3 and fp2 != fp3
 
         # 1. Empty workspace initializes fingerprint cleanly
         assert build_engine.reconcile_toolchain_state('armeabi-v7a', 'all', fp1, builds, prefix, tools, logs) == 'initialized'
@@ -97,7 +102,17 @@ def _run_tamper_suite(abi, tc=None, pkg_config=None, cc_version=None):
         ) == spec['fingerprint']
 
         # 2. Tampering with each wrapper/cross file MUST be rejected
-        for name in ('cc', 'cxx', 'cross.ini', 'cross.cmake'):
+        expected_files = list(spec['files'].keys())
+        if abi == 'armeabi-v7a':
+            assert 'cross-thumb.ini' in expected_files
+            assert '-mthumb' in spec['files']['cross-thumb.ini']
+            assert '-mthumb' not in spec['files']['cross.ini']
+            assert spec['ffmpeg_thumb_subdirs'] == ['libavformat', 'libavfilter']
+        else:
+            assert 'cross-thumb.ini' not in expected_files
+            assert spec['thumb_components'] == []
+            assert spec['ffmpeg_thumb_subdirs'] == []
+        for name in expected_files:
             orig = (tools / name).read_text()
             (tools / name).write_text(orig + '\n# tampered\n')
             try:
@@ -175,8 +190,23 @@ def test_libass_asm_align_patch():
             assert first_rel in str(exc)
 
 
+def test_ffmpeg_selective_thumb_config_mak():
+    with tempfile.TemporaryDirectory() as td:
+        mak = Path(td) / 'config.mak'
+        mak.write_text('ifndef FFMPEG_CONFIG_MAK\nCFLAGS=-O2 -marm\nendif # FFMPEG_CONFIG_MAK\n')
+        build_engine.apply_ffmpeg_selective_thumb(mak, ('libavformat', 'libavfilter'))
+        first = mak.read_text()
+        assert 'libavformat/%.o: ECFLAGS += -mthumb\n' in first
+        assert 'libavfilter/%.o: ECFLAGS += -mthumb\n' in first
+        assert first.index('libavfilter/%.o: ECFLAGS += -mthumb') < first.index('endif # FFMPEG_CONFIG_MAK')
+        # Idempotent on repeat application
+        build_engine.apply_ffmpeg_selective_thumb(mak, ('libavformat', 'libavfilter'))
+        assert mak.read_text() == first
+
+
 if __name__ == '__main__':
     test_toolchain_fingerprint_invalidation()
     test_verify_toolchain_files_tamper_detection()
+    test_ffmpeg_selective_thumb_config_mak()
     test_libass_asm_align_patch()
     print('Native build hygiene checks passed')

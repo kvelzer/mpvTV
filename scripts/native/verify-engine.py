@@ -27,6 +27,22 @@ JNI_METHODS = {'nativeCreate', 'nativeInitialize', 'nativeSet', 'nativeGet', 'na
 FILE_JNI_METHODS = {'nativeApiVersion', 'nativeRenameDirectory', 'nativeUnlinkFile'}
 
 
+def resolve_nm():
+    machine = platform.machine().lower()
+    if machine in ('x86_64', 'amd64') and (NDK / 'bin/llvm-nm').is_file():
+        return str(NDK / 'bin/llvm-nm')
+    for candidate in ('/usr/bin/llvm-nm-21', 'llvm-nm-21', 'llvm-nm', 'nm'):
+        p = Path(candidate)
+        if p.is_absolute():
+            if p.is_file() and os.access(p, os.X_OK):
+                return str(p)
+        else:
+            found = shutil.which(candidate)
+            if found:
+                return found
+    raise RuntimeError('Missing llvm-nm')
+
+
 def resolve_objdump():
     machine = platform.machine().lower()
     if machine in ('x86_64', 'amd64') and (NDK / 'bin/llvm-objdump').is_file():
@@ -222,6 +238,7 @@ def verify(abi, library_path=None, link_map_path=None, output_dir=None):
     link_map = Path(link_map_path).resolve() if link_map_path else ROOT / 'work/engine/logs' / abi / 'adapter-link.map'
     map_text = link_map.read_text()
     arm_attributes = None
+    armv7_thumb_verified = None
     if abi == 'armeabi-v7a':
         # Verify Android softfp + VFPv3 + NEONv1 baseline uniformly across the
         # entire engine (prevents host-compiler soft-float drift between ARM64
@@ -254,6 +271,34 @@ def verify(abi, library_path=None, link_map_path=None, output_dir=None):
                 f'Unexpected software FP call in {archive}({member})')
         assert f'{prefix / "lib/libdav1d.a"}(arm_32_msac.S.o)' in map_text, (
             'dav1d ARMv7 NEON entropy decoder (arm_32_msac.S.o) is not linked')
+
+        # Verify selective Thumb-2 vs ARM ISA placement across archives.
+        nm_bin = resolve_nm()
+        thumb_only = ['libmpv.a', 'libharfbuzz.a', 'libfreetype.a', 'libplacebo.a',
+                      'libfribidi.a', 'libunibreak.a', 'libmpvtv_charconv.a',
+                      'libavformat.a', 'libavfilter.a']
+        hybrid_thumb_c_arm_asm = ['libdav1d.a']
+        arm_only = ['libavcodec.a', 'libswscale.a', 'libswresample.a', 'libavutil.a',
+                    'libmbedcrypto.a', 'libmbedtls.a', 'libmbedx509.a', 'libass.a']
+        isa_counts = {}
+        for arch_name in thumb_only + hybrid_thumb_c_arm_asm + arm_only:
+            arch_path = prefix / 'lib' / arch_name
+            nm_out = subprocess.check_output([nm_bin, '--special-syms', str(arch_path)], text=True, timeout=30)
+            a_cnt = len(re.findall(r'\s\$a(?:\.\d+)?$', nm_out, re.M))
+            t_cnt = len(re.findall(r'\s\$t(?:\.\d+)?$', nm_out, re.M))
+            isa_counts[arch_name] = {'arm': a_cnt, 'thumb': t_cnt}
+            if arch_name in thumb_only:
+                assert t_cnt > 0 and a_cnt == 0, f'Expected pure Thumb-2 in {arch_name}, got arm={a_cnt} thumb={t_cnt}'
+            elif arch_name in hybrid_thumb_c_arm_asm:
+                assert t_cnt > 0 and a_cnt > 0, f'Expected Thumb-2 C + ARM NEON .S in {arch_name}, got arm={a_cnt} thumb={t_cnt}'
+            else:
+                assert a_cnt > 0 and t_cnt == 0, f'Expected pure ARM in {arch_name}, got arm={a_cnt} thumb={t_cnt}'
+        armv7_thumb_verified = {
+            'thumb_only_archives': thumb_only,
+            'hybrid_archives': hybrid_thumb_c_arm_asm,
+            'arm_preserved_archives': arm_only,
+            'mapping_symbol_counts': isa_counts,
+        }
 
     # Verify section-level dead-code elimination with real compiler, object, and linker evidence.
     ff_mak = (ROOT / 'work/engine/build' / abi / 'ffmpeg/ffbuild/config.mak').read_text()
@@ -323,6 +368,10 @@ def verify(abi, library_path=None, link_map_path=None, output_dir=None):
     if abi == 'armeabi-v7a':
         assert ffmpeg_cfg.get('HAVE_NEON_INLINE') == '1', 'FFmpeg ARMv7 inline NEON is disabled'
         assert ffmpeg_cfg.get('HAVE_INTRINSICS_NEON') == '1', 'FFmpeg ARMv7 NEON intrinsics are disabled'
+        ff_h_text = (ROOT / 'work/engine/build' / abi / 'ffmpeg/config.h').read_text()
+        assert re.search(r'^#define CONFIG_THUMB 0$', ff_h_text, re.M), 'FFmpeg global CONFIG_THUMB must stay 0 for ARM .S assembly'
+        assert 'libavformat/%.o: ECFLAGS += -mthumb' in ff_mak, 'FFmpeg libavformat selective Thumb-2 rule missing'
+        assert 'libavfilter/%.o: ECFLAGS += -mthumb' in ff_mak, 'FFmpeg libavfilter selective Thumb-2 rule missing'
     dav1d_config = ROOT / 'work/engine/build' / abi / 'dav1d/config.h'
     dav1d_flags = dict(re.findall(r'^#define ([A-Z0-9_]+) ([01])$', dav1d_config.read_text(), re.M))
     assert flags['CONFIG_LIBDAV1D_DECODER'] == '1', 'Software AV1 decoder is absent'
@@ -373,7 +422,8 @@ def verify(abi, library_path=None, link_map_path=None, output_dir=None):
                   **({'armv7_softfp_neon': True,
                       'ffmpeg_have_neon_inline': ffmpeg_cfg.get('HAVE_NEON_INLINE') == '1',
                       'ffmpeg_have_intrinsics_neon': ffmpeg_cfg.get('HAVE_INTRINSICS_NEON') == '1',
-                      'dav1d_armv7_msac_neon_linked': True} if abi == 'armeabi-v7a' else {}),
+                      'dav1d_armv7_msac_neon_linked': True,
+                      'armv7_selective_thumb2': armv7_thumb_verified} if abi == 'armeabi-v7a' else {}),
               },
               'source_built_crt_objects': crt_rows}
     (out / 'source-build-verification.json').write_text(json.dumps(result, indent=2) + '\n')

@@ -23,6 +23,18 @@ NDK = _NDK_ROOT / 'toolchains/llvm/prebuilt/linux-x86_64'
 RESOURCE = ROOT / '.tools/native-clang-resource'
 RECORDED_ROOT = '/usr/src/mpvtv'
 
+# Measured selective ARMv7 Thumb-2 component set (matched -O2 benchmarks):
+# - Thumb-2 (-mthumb) on cold/control-plane/text/shader/demux/filter libraries
+#   and dav1d C control code (dav1d NEON .S stays ARM via CONFIG_THUMB=0).
+# - Keep ARM (-marm) on hot FFmpeg codecs/DSP (libavcodec, libswresample,
+#   libswscale, libavutil), mbedtls (avoids +15% AES-128-GCM slowdown),
+#   libass (pure-C blur/rasterizer hot loops), compiler-rt, and bionic-crt.
+ARMV7_THUMB_COMPONENTS = frozenset({
+    'freetype', 'fribidi', 'harfbuzz', 'libunibreak',
+    'libplacebo', 'dav1d', 'mpv', 'libcxx-charconv', 'adapter',
+})
+ARMV7_FFMPEG_THUMB_SUBDIRS = ('libavformat', 'libavfilter')
+
 
 def find_tool(*candidates):
     for name in candidates:
@@ -93,16 +105,39 @@ def call(command, cwd, environment, log):
         subprocess.run(command, cwd=cwd, env=environment, stdout=f, stderr=subprocess.STDOUT, check=True)
 
 
+def apply_ffmpeg_selective_thumb(config_mak, subdirs):
+    """Add GNU Make target-specific -mthumb rules for selected pure-C FFmpeg subdirs."""
+    if not subdirs:
+        return
+    contents = config_mak.read_text()
+    rules = [f'{sub}/%.o: ECFLAGS += -mthumb' for sub in subdirs]
+    if all(rule in contents for rule in rules):
+        return
+    block = '# Selective ARMv7 Thumb-2 for pure-C FFmpeg subdirs (hot codecs/DSP stay ARM)\n' + '\n'.join(rules) + '\n'
+    marker = 'endif # FFMPEG_CONFIG_MAK'
+    if marker in contents:
+        contents = contents.replace(marker, block + marker, 1)
+    else:
+        if not contents.endswith('\n'):
+            contents += '\n'
+        contents += block
+    config_mak.write_text(contents)
+
+
 def compute_toolchain_fingerprint(cc_text, cxx_text, cross_ini_text, cross_cmake_text,
-                                  base_cflags, arch_flags, section_flags, cc_version):
+                                  base_cflags, arch_flags, section_flags, cc_version,
+                                  cross_thumb_ini_text='', thumb_components=(), ffmpeg_thumb_subdirs=()):
     payload = json.dumps({
         'cc': cc_text,
         'cxx': cxx_text,
         'cross_ini': cross_ini_text,
+        'cross_thumb_ini': cross_thumb_ini_text,
         'cross_cmake': cross_cmake_text,
         'base_cflags': base_cflags,
         'arch_flags': arch_flags,
         'section_flags': section_flags,
+        'thumb_components': sorted(thumb_components),
+        'ffmpeg_thumb_subdirs': list(ffmpeg_thumb_subdirs),
         'cc_version': cc_version,
     }, sort_keys=True).encode()
     return hashlib.sha256(payload).hexdigest()
@@ -203,17 +238,47 @@ set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
 set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
 set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
 '''
+    thumb_components = sorted(ARMV7_THUMB_COMPONENTS) if cpu == 'armv7' else []
+    ffmpeg_thumb_subdirs = list(ARMV7_FFMPEG_THUMB_SUBDIRS) if cpu == 'armv7' else []
+    cross_thumb_ini_text = ''
+    if cpu == 'armv7':
+        cross_thumb_ini_text = f'''[binaries]
+c = {repr(c)}
+cpp = {repr(cpp)}
+ar = {repr(tc['ar'])}
+strip = {repr(tc['strip'])}
+pkg-config = {repr(pkg_config)}
+[built-in options]
+c_args = {repr(['-O2', '-fPIC', *section_flags, '-mthumb'])}
+cpp_args = {repr(['-O2', '-fPIC', *section_flags, '-mthumb'])}
+c_link_args = ['-Wl,-z,max-page-size=16384']
+cpp_link_args = ['-Wl,-z,max-page-size=16384']
+[host_machine]
+system = 'android'
+cpu_family = 'arm'
+cpu = 'armv7'
+endian = 'little'
+[properties]
+needs_exe_wrapper = true
+'''
     if cc_version is None:
         cc_version = subprocess.check_output([tc['cc_bin'], '--version'], text=True).splitlines()[0].strip()
     fingerprint = compute_toolchain_fingerprint(
         cc_text, cxx_text, cross_ini_text, cross_cmake_text,
         base_cflags, arch_flags, section_flags, cc_version,
+        cross_thumb_ini_text=cross_thumb_ini_text,
+        thumb_components=thumb_components,
+        ffmpeg_thumb_subdirs=ffmpeg_thumb_subdirs,
     )
+    files = {'cc': cc_text, 'cxx': cxx_text, 'cross.ini': cross_ini_text, 'cross.cmake': cross_cmake_text}
+    if cross_thumb_ini_text:
+        files['cross-thumb.ini'] = cross_thumb_ini_text
     return {
         'target': target, 'cpu': cpu, 'host': host, 'tc': tc, 'remap': remap,
         'arch_flags': arch_flags, 'section_flags': section_flags, 'base_cflags': base_cflags,
+        'thumb_components': thumb_components, 'ffmpeg_thumb_subdirs': ffmpeg_thumb_subdirs,
         'c': c, 'cpp': cpp, 'cc_version': cc_version, 'fingerprint': fingerprint,
-        'files': {'cc': cc_text, 'cxx': cxx_text, 'cross.ini': cross_ini_text, 'cross.cmake': cross_cmake_text},
+        'files': files,
     }
 
 
@@ -238,6 +303,9 @@ def verify_toolchain_files(abi, prefix=None, tools=None, tc=None, pkg_config=Non
     recomputed = compute_toolchain_fingerprint(
         actual_texts['cc'], actual_texts['cxx'], actual_texts['cross.ini'], actual_texts['cross.cmake'],
         spec['base_cflags'], spec['arch_flags'], spec['section_flags'], spec['cc_version'],
+        cross_thumb_ini_text=actual_texts.get('cross-thumb.ini', ''),
+        thumb_components=spec['thumb_components'],
+        ffmpeg_thumb_subdirs=spec['ffmpeg_thumb_subdirs'],
     )
     if recorded != recomputed or recorded != spec['fingerprint']:
         raise ValueError(f'[{abi}] Toolchain fingerprint mismatch: recorded={recorded} expected={recomputed}')
@@ -255,12 +323,13 @@ def build(abi, component, adapter_output=None):
     for directory in (prefix, builds, tools, logs):
         directory.mkdir(parents=True, exist_ok=True)
 
-    spec = build_toolchain_spec(abi, prefix=prefix, tools=tools, prepare_bridge=True)
-    target, cpu, host, tc, remap = spec['target'], spec['cpu'], spec['host'], spec['tc'], spec['remap']
-    arch_flags, section_flags, base_cflags = spec['arch_flags'], spec['section_flags'], spec['base_cflags']
-    c, cpp, fingerprint = spec['c'], spec['cpp'], spec['fingerprint']
-    cc_text, cxx_text = spec['files']['cc'], spec['files']['cxx']
-    cross_ini_text, cross_cmake_text = spec['files']['cross.ini'], spec['files']['cross.cmake']
+    tc_spec = build_toolchain_spec(abi, prefix=prefix, tools=tools, prepare_bridge=True)
+    target, cpu, host, tc, remap = tc_spec['target'], tc_spec['cpu'], tc_spec['host'], tc_spec['tc'], tc_spec['remap']
+    arch_flags, section_flags, base_cflags = tc_spec['arch_flags'], tc_spec['section_flags'], tc_spec['base_cflags']
+    thumb_components, ffmpeg_thumb_subdirs = tc_spec['thumb_components'], tc_spec['ffmpeg_thumb_subdirs']
+    c, cpp, fingerprint = tc_spec['c'], tc_spec['cpp'], tc_spec['fingerprint']
+    cc_text, cxx_text = tc_spec['files']['cc'], tc_spec['files']['cxx']
+    cross_ini_text, cross_cmake_text = tc_spec['files']['cross.ini'], tc_spec['files']['cross.cmake']
     state = reconcile_toolchain_state(abi, component, fingerprint, builds, prefix, tools, logs)
     if state == 'cleaned':
         print(f'[{abi}] toolchain fingerprint changed; cleaned stale build/prefix/logs before full rebuild', flush=True)
@@ -282,6 +351,11 @@ def build(abi, component, adapter_output=None):
         'Version: 1.2.8\nLibs: -lz\nCflags:\n')
     cross = tools / 'cross.ini'
     cross.write_text(cross_ini_text)
+    cross_thumb = tools / 'cross-thumb.ini'
+    if 'cross-thumb.ini' in tc_spec['files']:
+        cross_thumb.write_text(tc_spec['files']['cross-thumb.ini'])
+    elif cross_thumb.exists():
+        cross_thumb.unlink()
     cmake_cross = tools / 'cross.cmake'
     cmake_cross.write_text(cross_cmake_text)
     components = ['compiler-rt', 'bionic-crt', 'mbedtls', 'freetype', 'fribidi', 'harfbuzz', 'libunibreak', 'libass', 'libplacebo', 'libcxx-charconv', 'dav1d', 'ffmpeg', 'mpv', 'adapter']
@@ -385,6 +459,8 @@ def build(abi, component, adapter_output=None):
                   '--disable-debug', f'--extra-cflags={base_cflags}',
                   '--extra-ldflags=-Wl,-z,max-page-size=16384', '--extra-libs=-lm'], build_dir, env, log)
             normalize_build_metadata(build_dir / 'config.h', 'FFMPEG_CONFIGURATION')
+            if ffmpeg_thumb_subdirs:
+                apply_ffmpeg_selective_thumb(build_dir / 'ffbuild/config.mak', ffmpeg_thumb_subdirs)
             call(['make', f'-j{jobs}'], build_dir, env, log)
             call(['make', 'install'], build_dir, env, log)
         elif name == 'libunibreak':
@@ -395,15 +471,19 @@ def build(abi, component, adapter_output=None):
             if not (derived_ub / 'configure').exists():
                 call(['autoreconf', '-fi'], derived_ub, env, log)
             build_dir.mkdir(exist_ok=True)
-            call([derived_ub / 'configure', f'--host={host}', f'--prefix={prefix}', '--enable-static', '--disable-shared'], build_dir, env, log)
-            call(['make', f'-j{jobs}'], build_dir, env, log)
-            call(['make', 'install'], build_dir, env, log)
+            ub_env = env.copy()
+            if name in thumb_components:
+                ub_env['CFLAGS'] = f'{base_cflags} -mthumb'
+            call([derived_ub / 'configure', f'--host={host}', f'--prefix={prefix}', '--enable-static', '--disable-shared'], build_dir, ub_env, log)
+            call(['make', f'-j{jobs}'], build_dir, ub_env, log)
+            call(['make', 'install'], build_dir, ub_env, log)
         elif name == 'libcxx-charconv':
             build_dir.mkdir(exist_ok=True)
             objects = []
+            cc_thumb = ['-mthumb'] if name in thumb_components else []
             for path in ['charconv.cpp', 'ryu/d2fixed.cpp', 'ryu/d2s.cpp', 'ryu/f2s.cpp']:
                 object_file = build_dir / (path.replace('/', '_') + '.o')
-                call([*cpp, '-std=c++20', '-O2', '-fPIC', *section_flags, '-fno-exceptions', '-fno-rtti',
+                call([*cpp, '-std=c++20', '-O2', '-fPIC', *section_flags, *cc_thumb, '-fno-exceptions', '-fno-rtti',
                       '-D_LIBCPP_BUILDING_LIBRARY', '-include', ROOT / 'scripts/native/charconv-compat.h',
                       '-I' + str(source), '-c', source / path,
                       '-o', object_file], ROOT, env, log)
@@ -423,7 +503,8 @@ def build(abi, component, adapter_output=None):
             for required in [runtime_archive, crt_dir / 'crtbegin_so.o', crt_dir / 'crtend_so.o']:
                 if not required.exists():
                     raise RuntimeError(f'Build compiler-rt,bionic-crt before adapter: {required}')
-            call([*c, '-O2', '-fPIC', *section_flags, '-shared', '-nostartfiles', '-nodefaultlibs',
+            adapter_thumb = ['-mthumb'] if name in thumb_components else []
+            call([*c, '-O2', '-fPIC', *section_flags, *adapter_thumb, '-shared', '-nostartfiles', '-nodefaultlibs',
                   '-Wl,-z,max-page-size=16384', '-Wl,--gc-sections',
                   '-Wl,--wrap=clock_gettime',
                   '-Wl,--no-undefined', '-Wl,--exclude-libs,ALL', '-I' + str(prefix / 'include'),
@@ -457,7 +538,8 @@ def build(abi, component, adapter_output=None):
                         '-Dmanpage-build=disabled', '-Dlibavdevice=disabled', '-Dx11=disabled',
                         '-Dwayland=disabled', '-Dopensles=enabled', '-Dvector=enabled', '-Dzlib=enabled'],
             }[name]
-            setup = [meson_bin, 'setup', build_dir, source, f'--cross-file={cross}',
+            selected_cross = cross_thumb if name in thumb_components else cross
+            setup = [meson_bin, 'setup', build_dir, source, f'--cross-file={selected_cross}',
                      f'--prefix={prefix}', '--libdir=lib', '--buildtype=release', '-Ddefault_library=static',
                      '-Dauto_features=disabled', *options]
             if (build_dir / 'meson-private/coredata.dat').exists():
