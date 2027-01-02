@@ -20,7 +20,9 @@ public final class SourceThumbnailDecoder implements ThumbnailRepository.Fallbac
     @Override public Bitmap decode(MediaItem item,int width,int height,ThumbnailRepository.CancelCheck cancel)throws Exception {
         // The existing engine owns read-only provider FDs through release; network input URIs stay out.
         if(!("file".equals(item.uri.getScheme())||"content".equals(item.uri.getScheme()))||cancel.cancelled()||!MpvEngine.available())return null;
-        if(!io.github.kvelzer.mpvtv.core.BufferPolicy.is64BitProcess() && item.size > 4L * 1024 * 1024 * 1024 && PlaybackSession.current() != null)return null;
+        // Defer fallback software decoding for >4 GiB files while 32-bit playback is active without poisoning the failure cache.
+        if(!io.github.kvelzer.mpvtv.core.BufferPolicy.is64BitProcess() && item.size > 4L * 1024 * 1024 * 1024 && PlaybackSession.current() != null)
+            throw new ThumbnailRepository.DeferredDecodeException();
         width=Math.max(1,Math.min(384,width));height=Math.max(1,Math.min(216,height));
         ImageReader reader=null;MpvEngine engine=null;
         try {

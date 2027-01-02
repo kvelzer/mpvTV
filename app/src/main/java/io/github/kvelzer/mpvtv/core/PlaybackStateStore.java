@@ -19,8 +19,18 @@ import java.util.Collections;
 public final class PlaybackStateStore {
     private static final Object HISTORY_LOCK = DirectoryRenameJournal.LOCK;
     private static final long REMOTE_RETENTION_MS = 7L * 24 * 60 * 60 * 1000;
+    private static final int MAX_MARKER_CACHE = 512;
+    private static final class CachedMarker {
+        final String raw;
+        final MarkerState state;
+        final long expiresMs;
+        CachedMarker(String raw, MarkerState state, long expiresMs) {
+            this.raw = raw; this.state = state; this.expiresMs = expiresMs;
+        }
+    }
     private final SharedPreferences states, preferences;
     private final DirectoryMutationGuard directoryGuard;
+    private final Map<String, CachedMarker> markerCache = new java.util.HashMap<>();
     public PlaybackStateStore(Context context) {
         states = context.getSharedPreferences("media-state-v1", Context.MODE_PRIVATE);
         preferences = context.getSharedPreferences("player-preferences", Context.MODE_PRIVATE);
@@ -33,6 +43,27 @@ public final class PlaybackStateStore {
                 && state.historyGeneration == states.getLong("history-generation", 0)
                 && (state.identityUri == null || state.identityGeneration ==
                     states.getLong(generationKey(state.identityUri), 0));
+        }
+    }
+
+    /** Lightweight immutable library-marker projection avoiding full playback JSON/list allocation. */
+    public static final class MarkerState {
+        public static final MarkerState EMPTY = new MarkerState(false, 0L, 0L, 0L);
+        public final boolean watched;
+        public final long lastWatchMs, finishedMs, fileTimeOverrideMs;
+
+        public MarkerState(boolean watched, long lastWatchMs, long finishedMs, long fileTimeOverrideMs) {
+            this.watched = watched;
+            this.lastWatchMs = lastWatchMs;
+            this.finishedMs = finishedMs;
+            this.fileTimeOverrideMs = fileTimeOverrideMs;
+        }
+
+        public static MarkerState from(State state) {
+            if (state == null) return EMPTY;
+            if (!state.watched && state.lastWatchMs == 0L && state.finishedMs == 0L && state.fileTimeOverrideMs == 0L)
+                return EMPTY;
+            return new MarkerState(state.watched, state.lastWatchMs, state.finishedMs, state.fileTimeOverrideMs);
         }
     }
 
@@ -58,6 +89,101 @@ public final class PlaybackStateStore {
     public synchronized State read(Uri uri) {
         synchronized(HISTORY_LOCK) {
             State state = readSnapshot(uri); bind(state, uri); return state;
+        }
+    }
+
+    /**
+     * Read only library-display/sort marker fields without allocating State lists,
+     * reading default playback preferences, or binding identity generations.
+     * Expired snapshots delegate to read(uri) to preserve exact migration/cleanup semantics.
+     * Synchronized on this before HISTORY_LOCK to preserve total lock order across expiry paths.
+     */
+    public synchronized MarkerState readMarkerState(Uri uri) {
+        synchronized(HISTORY_LOCK) {
+            String k = key(uri);
+            String value = states.getString(k, null);
+            if (value == null) return MarkerState.EMPTY;
+            return parseMarkerState(uri, k, value, System.currentTimeMillis());
+        }
+    }
+
+    /**
+     * Batch-read library markers for a set of items under a single (this -> HISTORY_LOCK) acquisition.
+     * Returns only non-empty marker entries; absent URIs correspond to MarkerState.EMPTY.
+     * Never parses, migrates, or removes unrelated entries outside the requested items.
+     */
+    public synchronized Map<Uri, MarkerState> readMarkerStates(java.util.Collection<MediaItem> items) {
+        if (items == null || items.isEmpty()) return Collections.emptyMap();
+        synchronized(HISTORY_LOCK) {
+            Map<String, ?> all = states.getAll();
+            if (all.isEmpty()) return Collections.emptyMap();
+            long now = System.currentTimeMillis();
+            Map<Uri, MarkerState> out = null;
+            if (all.size() * 2 <= items.size()) {
+                // Index raw stored strings by canonical URI without parsing or mutating unrelated history.
+                Map<String, String> rawByCanonical = null;
+                for (Map.Entry<String, ?> entry : all.entrySet()) {
+                    String prefKey = entry.getKey();
+                    if (!prefKey.startsWith("uri:") || !(entry.getValue() instanceof String)) continue;
+                    if (rawByCanonical == null) rawByCanonical = new java.util.HashMap<>();
+                    rawByCanonical.put(prefKey.substring(4), (String) entry.getValue());
+                }
+                if (rawByCanonical == null) return Collections.emptyMap();
+                for (MediaItem item : items) {
+                    String canonical = canonicalIdentity(item.uri);
+                    String raw = rawByCanonical.get(canonical);
+                    if (raw == null) continue;
+                    MarkerState ms = parseMarkerState(item.uri, "uri:" + canonical, raw, now);
+                    if (ms != MarkerState.EMPTY) {
+                        if (out == null) out = new java.util.HashMap<>();
+                        out.put(item.uri, ms);
+                    }
+                }
+            } else {
+                for (MediaItem item : items) {
+                    String prefKey = key(item.uri);
+                    Object raw = all.get(prefKey);
+                    if (!(raw instanceof String)) continue;
+                    MarkerState ms = parseMarkerState(item.uri, prefKey, (String) raw, now);
+                    if (ms != MarkerState.EMPTY) {
+                        if (out == null) out = new java.util.HashMap<>();
+                        out.put(item.uri, ms);
+                    }
+                }
+            }
+            return out == null ? Collections.<Uri, MarkerState>emptyMap() : out;
+        }
+    }
+
+    private MarkerState parseMarkerState(Uri uri, String prefKey, String raw, long now) {
+        CachedMarker cached = markerCache.get(prefKey);
+        if (cached != null && (cached.raw == raw || cached.raw.equals(raw))) {
+            if (cached.expiresMs == 0L || cached.expiresMs >= now) return cached.state;
+        }
+        try {
+            JSONObject data = new JSONObject(raw);
+            long expires = data.optLong("expiresMs", 0);
+            if (expires > 0 && expires < now) {
+                markerCache.remove(prefKey);
+                Uri resolved = uri != null ? uri : Uri.parse(prefKey.substring(4));
+                return MarkerState.from(read(resolved));
+            }
+            boolean watched = data.optBoolean("watched");
+            long lastWatchMs = data.optLong("lastWatchMs");
+            long finishedMs = data.optLong("finishedMs");
+            long fileTimeOverrideMs = data.optLong("fileTimeOverrideMs");
+            MarkerState result = (!watched && lastWatchMs == 0L && finishedMs == 0L && fileTimeOverrideMs == 0L)
+                ? MarkerState.EMPTY
+                : new MarkerState(watched, lastWatchMs, finishedMs, fileTimeOverrideMs);
+            if (markerCache.size() >= MAX_MARKER_CACHE && !markerCache.containsKey(prefKey)) {
+                markerCache.clear();
+            }
+            markerCache.put(prefKey, new CachedMarker(raw, result, expires));
+            return result;
+        } catch (JSONException e) {
+            markerCache.remove(prefKey);
+            if (!directoryGuard.pending()) states.edit().remove(prefKey).apply();
+            return MarkerState.EMPTY;
         }
     }
     private State readSnapshot(Uri uri) {
@@ -372,12 +498,20 @@ public final class PlaybackStateStore {
     }
     /** Global marker selection includes saved remote/unavailable identities. */
     public synchronized Uri lastPlayedUri() {
-        Uri candidate = null; long latest = 0;
-        for (String name : states.getAll().keySet()) if (name.startsWith("uri:")) {
-            Uri uri = Uri.parse(name.substring(4)); long watch = read(uri).lastWatchMs;
-            if (watch > latest) { latest = watch; candidate = uri; }
+        synchronized(HISTORY_LOCK) {
+            Uri candidate = null; long latest = 0;
+            long now = System.currentTimeMillis();
+            for (Map.Entry<String, ?> entry : states.getAll().entrySet()) {
+                String name = entry.getKey();
+                if (!name.startsWith("uri:") || !(entry.getValue() instanceof String)) continue;
+                MarkerState ms = parseMarkerState(null, name, (String) entry.getValue(), now);
+                if (ms.lastWatchMs > latest) {
+                    latest = ms.lastWatchMs;
+                    candidate = Uri.parse(name.substring(4));
+                }
+            }
+            return candidate;
         }
-        return candidate;
     }
     public synchronized boolean remap(Uri oldUri, Uri newUri) {
         return remap(oldUri, newUri, Collections.<Uri,Uri>emptyMap(), null);
@@ -561,7 +695,9 @@ public final class PlaybackStateStore {
         return true;
     }
     private long nextGeneration(String uri) { return states.getLong(generationKey(uri),0)+1; }
-    private static String generationKey(String uri) { return "uri-generation:" + NetworkRequest.sanitizedUri(uri); }
+    private static String generationKey(String uri) {
+        return "uri-generation:" + (isPlainLocalUri(uri) ? uri : NetworkRequest.sanitizedUri(uri));
+    }
     public synchronized void prune() {
         synchronized(HISTORY_LOCK) {
         if(directoryGuard.pending())return;
@@ -726,12 +862,21 @@ public final class PlaybackStateStore {
         } catch (JSONException ignored) { }
         return Collections.unmodifiableList(result);
     }
+    private static boolean isPlainLocalUri(String raw) {
+        if (raw == null) return false;
+        int len = raw.length();
+        if (len < 6 || raw.charAt(0) <= ' ' || raw.charAt(len - 1) <= ' ') return false;
+        return raw.startsWith("file:") || raw.startsWith("content:");
+    }
     private static String canonicalIdentity(Uri uri) {
         if (uri == null) throw new IllegalArgumentException("URI required");
-        return NetworkRequest.sanitizedUri(uri.toString());
+        String raw = uri.toString();
+        return isPlainLocalUri(raw) ? raw : NetworkRequest.sanitizedUri(raw);
     }
-    private static String key(Uri uri) { return key(canonicalIdentity(uri)); }
-    private static String key(String uri) { return "uri:" + NetworkRequest.sanitizedUri(uri); }
+    private static String key(Uri uri) { return "uri:" + canonicalIdentity(uri); }
+    private static String key(String uri) {
+        return "uri:" + (isPlainLocalUri(uri) ? uri : NetworkRequest.sanitizedUri(uri));
+    }
     private static void readStrings(JSONArray array, List<String> target) {
         if (array == null) return;
         for (int i = 0; i < array.length(); i++) {

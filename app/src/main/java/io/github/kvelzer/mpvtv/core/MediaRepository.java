@@ -30,8 +30,10 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -82,6 +84,7 @@ public final class MediaRepository {
     }
     public enum Sort { NAME, DATE, SIZE, DURATION, RESOLUTION, TYPE, FOLDER, WATCH_STATE, WATCH_TIME, FRAME_RATE }
     public interface StateLookup { PlaybackStateStore.State state(Uri uri); }
+    public interface MarkerLookup { PlaybackStateStore.MarkerState marker(Uri uri); }
     public interface TransferProgress { void transferred(long bytes); }
     public static final class MoveSourceException extends IOException {
         public final Uri destination;
@@ -190,14 +193,84 @@ public final class MediaRepository {
         }
     }
 
+    /** Per-discover() memoization context; strictly scoped to one scan so filesystem changes are never stale. */
+    private static final class ScanContext {
+        final String[] excludedCanonical;
+        final String[] excludedFallback;
+        final List<File> canonicalRoots;
+        final Map<String, Boolean> dirEligible = new HashMap<>();
+        final Map<String, Boolean> inspectable = new HashMap<>();
+
+        ScanContext(Config config) {
+            List<String> excl = new ArrayList<>();
+            List<String> exclFallback = new ArrayList<>();
+            for (String excluded : config.excludedPaths) {
+                if (excluded == null || excluded.startsWith("content:")) continue;
+                try {
+                    excl.add(new File(excluded).getCanonicalPath());
+                } catch (IOException | SecurityException unreadable) {
+                    // Never drop an exclusion if canonicalization fails on an unavailable mount;
+                    // match normalized absolute path as a fail-closed fallback.
+                    String fallback = normalizeFallbackPath(new File(excluded).getAbsolutePath());
+                    if (!fallback.isEmpty()) exclFallback.add(fallback);
+                }
+            }
+            excludedCanonical = excl.toArray(new String[0]);
+            excludedFallback = exclFallback.toArray(new String[0]);
+            canonicalRoots = new ArrayList<>(config.fileRoots.size());
+            for (File root : config.fileRoots) {
+                if (root == null) continue;
+                try {
+                    canonicalRoots.add(root.getCanonicalFile());
+                } catch (IOException | SecurityException unreadable) {
+                    // Do not abort discovery because one root cannot be canonicalized;
+                    // scanFiles handles per-root warnings individually, and an unreadable
+                    // root cannot prove indexed files missing.
+                }
+            }
+        }
+
+        private static String normalizeFallbackPath(String path) {
+            if (path == null) return "";
+            while (path.length() > 1 && path.endsWith(File.separator)) {
+                path = path.substring(0, path.length() - 1);
+            }
+            return path;
+        }
+
+        boolean isExcluded(String canonicalPath, String rawAbsolutePath) {
+            for (String base : excludedCanonical) {
+                if (canonicalPath.equals(base) || canonicalPath.startsWith(base + File.separator)) return true;
+            }
+            if (excludedFallback.length > 0) {
+                String normRaw = rawAbsolutePath == null ? "" : normalizeFallbackPath(rawAbsolutePath);
+                for (String base : excludedFallback) {
+                    if (canonicalPath.equals(base) || canonicalPath.startsWith(base + File.separator)
+                        || normRaw.equals(base) || normRaw.startsWith(base + File.separator)) return true;
+                }
+            }
+            return false;
+        }
+
+        boolean isInspectable(File directory) {
+            String key = directory.getPath();
+            Boolean cached = inspectable.get(key);
+            if (cached != null) return cached;
+            boolean ok = inspectableDirectory(directory);
+            inspectable.put(key, ok);
+            return ok;
+        }
+    }
+
     public Result discover(Config config, Cancellation cancellation) throws IOException {
         LinkedHashMap<String, MediaItem> found = new LinkedHashMap<>();
         ArrayList<String> warnings = new ArrayList<>();
         DocumentFolders.Builder documentFolders = new DocumentFolders.Builder();
         Set<String> visited = new HashSet<>();
-        if (config.includeMediaStore) scanMediaStore(config, cancellation, found, warnings);
+        ScanContext scanCtx = new ScanContext(config);
+        if (config.includeMediaStore) scanMediaStore(config, cancellation, found, warnings, scanCtx);
         for (File root : config.fileRoots) {
-            try { scanFiles(root, config, cancellation, found, visited, warnings); }
+            try { scanFiles(root, config, cancellation, found, visited, warnings, scanCtx); }
             catch (java.io.InterruptedIOException e) { throw e; }
             catch (IOException | SecurityException e) { warnings.add("Folder scan: " + safeMessage(e)); }
         }
@@ -216,11 +289,16 @@ public final class MediaRepository {
         return new Result(items, warnings, documentFolders.build());
     }
 
-    private void scanMediaStore(Config config, Cancellation cancellation, Map<String, MediaItem> found, List<String> warnings) throws IOException {
+    private void scanMediaStore(Config config, Cancellation cancellation, Map<String, MediaItem> found,
+                                List<String> warnings, ScanContext scanCtx) throws IOException {
         String[] columns = {MediaStore.Video.Media._ID, MediaStore.Video.Media.DISPLAY_NAME,
                 MediaStore.Video.Media.MIME_TYPE, MediaStore.Video.Media.SIZE, MediaStore.Video.Media.DATE_MODIFIED,
                 MediaStore.Video.Media.DURATION, MediaStore.Video.Media.WIDTH, MediaStore.Video.Media.HEIGHT,
                 MediaStore.Video.Media.DATA};
+        Set<String> confirmedMissing;
+        synchronized (INDEX_STATE_LOCK) {
+            confirmedMissing = new HashSet<>(indexState.getStringSet("confirmed-missing", Collections.<String>emptySet()));
+        }
         CancellationSignal signal=new CancellationSignal();
         try (Cancellation.Registration registration=cancellation.onCancel(new Runnable(){@Override public void run(){signal.cancel();}});
              Cursor c = context.getContentResolver().query(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, columns, null, null, null, signal)) {
@@ -228,20 +306,26 @@ public final class MediaRepository {
             while (c.moveToNext()) {
                 cancellation.check();
                 String path = c.getString(8), name = c.getString(1);
-                File file = path == null ? null : new File(path);
-                if (file != null) {
-                    String canonical = file.getCanonicalPath();
-                    if (file.exists()) markIndexedFileMissing(canonical, false);
-                    else if (indexedFileMissing(file, config)) { markIndexedFileMissing(canonical, true); continue; }
-                    if (indexedFileConfirmedMissing(canonical)) continue;
-                }
                 if (name != null && !config.includeHidden && name.startsWith(".")) continue;
-                if (file != null && !eligible(file, config)) continue;
+                File file = path == null ? null : new File(path);
+                String canonical = null;
+                if (file != null) {
+                    canonical = file.getCanonicalPath();
+                    if (file.exists()) {
+                        if (confirmedMissing.remove(canonical)) markIndexedFileMissing(canonical, false);
+                    } else if (indexedFileMissing(file, canonical, config, scanCtx)) {
+                        if (confirmedMissing.add(canonical)) markIndexedFileMissing(canonical, true);
+                        continue;
+                    } else if (confirmedMissing.contains(canonical)) {
+                        continue;
+                    }
+                    if (!eligibleFile(file, canonical, config, scanCtx)) continue;
+                }
                 Uri uri = ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, c.getLong(0));
                 String parent = file == null ? "Media" : file.getParent();
                 MediaItem item = new MediaItem(uri, name, c.getString(2), parent, c.getLong(3),
                         c.getLong(4) * 1000, c.getLong(5), c.getInt(6), c.getInt(7), file);
-                found.put(file == null ? uri.toString() : file.getCanonicalPath(), item);
+                found.put(canonical == null ? uri.toString() : canonical, item);
             }
         } catch (SecurityException e) { warnings.add("Grant access to videos or choose a folder"); }
         catch (RuntimeException e) { warnings.add("Media index: " + safeMessage(e)); }
@@ -249,18 +333,24 @@ public final class MediaRepository {
 
     /** A missing parent is conclusive only inside a currently readable scan root. */
     static boolean indexedFileMissing(File file, Config config) throws IOException {
-        File path = file.getCanonicalFile();
+        return indexedFileMissing(file, file.getCanonicalPath(), config, null);
+    }
+
+    private static boolean indexedFileMissing(File file, String canonicalPath, Config config, ScanContext scanCtx) throws IOException {
+        File path = new File(canonicalPath);
         if (path.exists()) return false;
         File parent = path.getParentFile();
         if (parent == null) return false;
         // Keep inaccessible index entries: absence behind a denied directory is unknown.
-        if (parent.exists()) return inspectableDirectory(parent);
+        if (parent.exists()) return scanCtx != null ? scanCtx.isInspectable(parent) : inspectableDirectory(parent);
         File ancestor = parent;
         while (ancestor != null && !ancestor.exists()) ancestor = ancestor.getParentFile();
-        if (ancestor == null || !inspectableDirectory(ancestor)) return false;
-        for (File root : config.fileRoots) {
-            File known = root.getCanonicalFile();
-            if (!inspectableDirectory(known)) continue;
+        if (ancestor == null || !(scanCtx != null ? scanCtx.isInspectable(ancestor) : inspectableDirectory(ancestor))) return false;
+        List<File> roots = scanCtx != null ? scanCtx.canonicalRoots : null;
+        int rootCount = roots != null ? roots.size() : config.fileRoots.size();
+        for (int i = 0; i < rootCount; i++) {
+            File known = roots != null ? roots.get(i) : config.fileRoots.get(i).getCanonicalFile();
+            if (!(scanCtx != null ? scanCtx.isInspectable(known) : inspectableDirectory(known))) continue;
             String base = known.getPath(), nearest = ancestor.getPath();
             if (nearest.equals(base) || nearest.startsWith(base.endsWith(File.separator) ? base : base + File.separator)) return true;
         }
@@ -272,40 +362,61 @@ public final class MediaRepository {
     }
 
     private void scanFiles(File file, Config config, Cancellation cancellation, Map<String, MediaItem> found,
-                           Set<String> visited, List<String> warnings) throws IOException {
+                           Set<String> visited, List<String> warnings, ScanContext scanCtx) throws IOException {
         cancellation.check();
-        if (!eligible(file, config)) return;
-        String path = file.getCanonicalPath();
-        if (!visited.add(path)) return;
-        if (file.isDirectory()) {
-            File[] children = file.listFiles();
-            if (children == null) { warnings.add("Folder cannot be read: " + file.getName()); return; }
-            for (File child : children) {
-                try { scanFiles(child, config, cancellation, found, visited, warnings); }
-                catch (java.io.InterruptedIOException e) { throw e; }
-                catch (IOException | SecurityException e) { warnings.add("Unreadable entry: " + child.getName()); }
+        String name = file.getName();
+        if (!config.includeHidden && name.startsWith(".")) return;
+        boolean isDir = file.isDirectory();
+        if (!isDir) {
+            if (!isVideo(name) || !file.isFile()) return;
+            String path = file.getCanonicalPath();
+            if (!eligibleFile(file, path, config, scanCtx)) return;
+            if (!visited.add(path)) return;
+            if (!found.containsKey(path)) {
+                MediaItem item = new MediaItem(Uri.fromFile(file), name, mime(name), file.getParent(),
+                        file.length(), file.lastModified(), 0, 0, 0, file);
+                if (config.readFileMetadata) item = metadata(item);
+                found.put(path, item);
             }
-        } else if (file.isFile() && isVideo(file.getName()) && !found.containsKey(path)) {
-            MediaItem item = new MediaItem(Uri.fromFile(file), file.getName(), mime(file.getName()), file.getParent(),
-                    file.length(), file.lastModified(), 0, 0, 0, file);
-            if (config.readFileMetadata) item = metadata(item);
-            found.put(path, item);
+            return;
+        }
+        String path = file.getCanonicalPath();
+        if (!eligibleDir(file, path, config, scanCtx)) return;
+        if (!visited.add(path)) return;
+        File[] children = file.listFiles();
+        if (children == null) { warnings.add("Folder cannot be read: " + name); return; }
+        for (File child : children) {
+            try { scanFiles(child, config, cancellation, found, visited, warnings, scanCtx); }
+            catch (java.io.InterruptedIOException e) { throw e; }
+            catch (IOException | SecurityException e) { warnings.add("Unreadable entry: " + child.getName()); }
         }
     }
 
-    private static boolean eligible(File file, Config config) throws IOException {
+    private static boolean eligibleFile(File file, String canonicalPath, Config config, ScanContext scanCtx) {
         if (file == null) return false;
-        String path = file.getCanonicalPath();
-        for (String excluded : config.excludedPaths) {
-            if (excluded.startsWith("content:")) continue;
-            String base = new File(excluded).getCanonicalPath();
-            if (path.equals(base) || path.startsWith(base + File.separator)) return false;
-        }
-        for (File cursor = file.isDirectory() ? file : file.getParentFile(); cursor != null; cursor = cursor.getParentFile()) {
-            if (!config.includeHidden && cursor.getName().startsWith(".")) return false;
-            if (config.respectNomedia && new File(cursor, ".nomedia").exists()) return false;
-        }
-        return config.includeHidden || !file.getName().startsWith(".");
+        if (!config.includeHidden && file.getName().startsWith(".")) return false;
+        if (scanCtx.isExcluded(canonicalPath, file.getAbsolutePath())) return false;
+        return checkAncestors(file.getParentFile(), config, scanCtx);
+    }
+
+    private static boolean eligibleDir(File dir, String canonicalPath, Config config, ScanContext scanCtx) {
+        if (dir == null) return false;
+        if (!config.includeHidden && dir.getName().startsWith(".")) return false;
+        if (scanCtx.isExcluded(canonicalPath, dir.getAbsolutePath())) return false;
+        return checkAncestors(dir, config, scanCtx);
+    }
+
+    private static boolean checkAncestors(File dir, Config config, ScanContext scanCtx) {
+        if (dir == null) return true;
+        String key = dir.getPath();
+        Boolean cached = scanCtx.dirEligible.get(key);
+        if (cached != null) return cached;
+        boolean ok = true;
+        if (!config.includeHidden && dir.getName().startsWith(".")) ok = false;
+        else if (config.respectNomedia && new File(dir, ".nomedia").exists()) ok = false;
+        else ok = checkAncestors(dir.getParentFile(), config, scanCtx);
+        scanCtx.dirEligible.put(key, ok);
+        return ok;
     }
 
     private String documentFolderName(Uri uri,Cancellation cancellation,List<String> warnings)throws IOException {
@@ -340,6 +451,7 @@ public final class MediaRepository {
         } catch (SecurityException e) { warnings.add("Document folder access revoked"); return; }
         catch (RuntimeException e) { warnings.add("Document folder: " + safeMessage(e)); return; }
         for (Doc doc : docs) {
+            cancellation.check();
             if (doc.name == null || (!config.includeHidden && doc.name.startsWith("."))) continue;
             Uri uri = DocumentsContract.buildDocumentUriUsingTree(parent, doc.id);
             if (DocumentsContract.Document.MIME_TYPE_DIR.equals(doc.mime)) scanDocuments(uri, parent.toString(), doc.name, config, cancellation, found, visited, warnings, documentFolders);
@@ -357,12 +469,20 @@ public final class MediaRepository {
         }
     }
 
+    private static final Set<String> VIDEO_EXTENSIONS = new HashSet<>(Arrays.asList(
+            "mp4", "mkv", "webm", "avi", "mov", "mpeg", "mpg", "m4v", "3gp", "3g2",
+            "flv", "f4v", "wmv", "asf", "vob", "ts", "mts", "m2ts", "rm", "rmvb", "ogv", "divx"));
+
     public MediaItem metadata(MediaItem item) {
         return MetadataRepository.get(context).readBlocking(item);
     }
     public static boolean isVideo(String name) {
-        String extension = SubtitleRepository.extension(name);
-        return !extension.isEmpty() && "|mp4|mkv|webm|avi|mov|mpeg|mpg|m4v|3gp|3g2|flv|f4v|wmv|asf|vob|ts|mts|m2ts|rm|rmvb|ogv|divx|".contains("|" + extension + "|");
+        if (name == null) return false;
+        int dot = name.lastIndexOf('.');
+        if (dot < 0 || dot + 1 >= name.length()) return false;
+        int extLen = name.length() - (dot + 1);
+        if (extLen > 5) return false;
+        return VIDEO_EXTENSIONS.contains(name.substring(dot + 1).toLowerCase(Locale.US));
     }
     private static String mime(String name) {
         String type = MimeTypeMap.getSingleton().getMimeTypeFromExtension(SubtitleRepository.extension(name));
@@ -385,7 +505,7 @@ public final class MediaRepository {
         return result;
     }
     public static void sort(List<MediaItem> items, final Sort sort, final boolean ascending) {
-        sort(items, sort, ascending, null);
+        sortByMarkers(items, sort, ascending, null, 7, 0L, Long.MIN_VALUE);
     }
     public static void sort(List<MediaItem> items, final Sort sort, final boolean ascending, final StateLookup states) {
         MediaItem candidate = lastPlayed(items, states);
@@ -401,48 +521,101 @@ public final class MediaRepository {
         }
         return candidate;
     }
+    public static MediaItem lastPlayedByMarkers(List<MediaItem> items, MarkerLookup markers) {
+        MediaItem candidate = null; long latest = 0;
+        if (markers != null) for (MediaItem item : items) {
+            long watch = markers.marker(item.uri).lastWatchMs;
+            if (watch > latest) { latest = watch; candidate = item; }
+        }
+        return candidate;
+    }
     public static void sort(List<MediaItem> items, final Sort sort, final boolean ascending,
                             final StateLookup states, final int newDays, final long now, final long threshold) {
-        Collections.sort(items, new Comparator<MediaItem>() {
-            private int flags(MediaItem item) {
-                PlaybackStateStore.State s = states == null ? new PlaybackStateStore.State() : states.state(item.uri);
-                return LibraryMarkers.flags(s.watched,s.lastWatchMs,s.finishedMs,s.fileTimeOverrideMs,
-                    item.modifiedMs,newDays,now,threshold);
+        MarkerLookup markers = states == null ? null : new MarkerLookup() {
+            @Override public PlaybackStateStore.MarkerState marker(Uri uri) {
+                return PlaybackStateStore.MarkerState.from(states.state(uri));
             }
-            @Override public int compare(MediaItem a, MediaItem b) {
-                int value;
-                switch (sort) {
-                    case DATE: value = Long.compare(a.modifiedMs, b.modifiedMs); break;
-                    case SIZE: value = Long.compare(a.size, b.size); break;
-                    case DURATION: value = Long.compare(a.durationMs, b.durationMs); break;
-                    case RESOLUTION: value = compareResolution(a,b); break;
-                    case TYPE: value = compareType(a,b); break;
-                    case FOLDER: value = a.parent.compareToIgnoreCase(b.parent); break;
-                    case FRAME_RATE: value = Float.compare(a.frameRate, b.frameRate); break;
-                    case WATCH_TIME: value = states == null ? 0 : Long.compare(states.state(a.uri).lastWatchMs, states.state(b.uri).lastWatchMs); break;
-                    case WATCH_STATE: value = LibraryMarkers.compareStatus(flags(a),flags(b)); break;
-                    default: value = naturalCompare(a.name, b.name);
-                }
-                if (value != 0) return ascending ? value : -value;
-                // Compound sort rules reverse only the selected primary key.
-                // Local Path compares only its parent key; equal parents retain input order.
-                if(sort==Sort.FOLDER)return 0;
-                if(sort==Sort.RESOLUTION){value=Float.compare(b.frameRate,a.frameRate);if(value!=0)return value;}
-                if(sort==Sort.FRAME_RATE){value=compareResolution(b,a);if(value!=0)return value;}
-                if(sort!=Sort.NAME){value=naturalCompare(a.name,b.name);if(value!=0)return value;}
-                if(sort!=Sort.WATCH_STATE){value=LibraryMarkers.compareStatus(flags(a),flags(b));if(value!=0)return value;}
-                if(sort!=Sort.WATCH_TIME&&states!=null){value=Long.compare(states.state(b.uri).lastWatchMs,states.state(a.uri).lastWatchMs);if(value!=0)return value;}
-                return 0; // Stable input ties; no invented URI comparison for compound choices.
+        };
+        sortByMarkers(items, sort, ascending, markers, newDays, now, threshold);
+    }
+
+    /** Precomputed per-item sort key avoiding O(N log N) state lookups, flag recomputations, and suffix allocations. */
+    static final class SortKey {
+        final MediaItem item;
+        final int flags;
+        final long lastWatchMs;
+        final String suffix;
+        final int originalIndex;
+
+        SortKey(MediaItem item, int flags, long lastWatchMs, String suffix, int originalIndex) {
+            this.item = item;
+            this.flags = flags;
+            this.lastWatchMs = lastWatchMs;
+            this.suffix = suffix;
+            this.originalIndex = originalIndex;
+        }
+    }
+
+    static SortKey makeSortKey(MediaItem item, int originalIndex, Sort sort, MarkerLookup markers,
+                               int newDays, long now, long threshold) {
+        PlaybackStateStore.MarkerState s = markers == null ? PlaybackStateStore.MarkerState.EMPTY : markers.marker(item.uri);
+        int flags = LibraryMarkers.flags(s.watched, s.lastWatchMs, s.finishedMs, s.fileTimeOverrideMs,
+                item.modifiedMs, newDays, now, threshold);
+        String suffix = sort == Sort.TYPE ? sortSuffix(item) : null;
+        return new SortKey(item, flags, s.lastWatchMs, suffix, originalIndex);
+    }
+
+    static int compareSortKeys(SortKey ka, SortKey kb, Sort sort, boolean ascending, boolean hasMarkers) {
+        MediaItem a = ka.item, b = kb.item;
+        int value;
+        switch (sort) {
+            case DATE: value = Long.compare(a.modifiedMs, b.modifiedMs); break;
+            case SIZE: value = Long.compare(a.size, b.size); break;
+            case DURATION: value = Long.compare(a.durationMs, b.durationMs); break;
+            case RESOLUTION: value = compareResolution(a, b); break;
+            case TYPE: value = compareTypeStrings(ka.suffix, kb.suffix); break;
+            case FOLDER: value = a.parent.compareToIgnoreCase(b.parent); break;
+            case FRAME_RATE: value = Float.compare(a.frameRate, b.frameRate); break;
+            case WATCH_TIME: value = hasMarkers ? Long.compare(ka.lastWatchMs, kb.lastWatchMs) : 0; break;
+            case WATCH_STATE: value = LibraryMarkers.compareStatus(ka.flags, kb.flags); break;
+            default: value = naturalCompare(a.name, b.name);
+        }
+        if (value != 0) return ascending ? value : -value;
+        // Compound sort rules reverse only the selected primary key.
+        // Local Path compares only its parent key; equal parents retain input order.
+        if (sort == Sort.FOLDER) return 0;
+        if (sort == Sort.RESOLUTION) { value = Float.compare(b.frameRate, a.frameRate); if (value != 0) return value; }
+        if (sort == Sort.FRAME_RATE) { value = compareResolution(b, a); if (value != 0) return value; }
+        if (sort != Sort.NAME) { value = naturalCompare(a.name, b.name); if (value != 0) return value; }
+        if (sort != Sort.WATCH_STATE) { value = LibraryMarkers.compareStatus(ka.flags, kb.flags); if (value != 0) return value; }
+        if (sort != Sort.WATCH_TIME && hasMarkers) { value = Long.compare(kb.lastWatchMs, ka.lastWatchMs); if (value != 0) return value; }
+        return 0; // Stable input ties; no invented URI comparison for compound choices.
+    }
+
+    public static void sortByMarkers(List<MediaItem> items, final Sort sort, final boolean ascending,
+                                     final MarkerLookup markers, final int newDays, final long now, final long threshold) {
+        final int n = items.size();
+        if (n <= 1) return;
+        final boolean hasMarkers = markers != null;
+        final SortKey[] keys = new SortKey[n];
+        for (int i = 0; i < n; i++) {
+            keys[i] = makeSortKey(items.get(i), i, sort, markers, newDays, now, threshold);
+        }
+        Arrays.sort(keys, new Comparator<SortKey>() {
+            @Override public int compare(SortKey ka, SortKey kb) {
+                return compareSortKeys(ka, kb, sort, ascending, hasMarkers);
             }
         });
+        for (int i = 0; i < n; i++) {
+            items.set(i, keys[i].item);
+        }
     }
     /** Reference local-video key compares coded height, then coded width, rather than area. */
     private static int compareResolution(MediaItem a,MediaItem b){
         int height=Integer.compare(a.height,b.height);
         return height!=0?height:Integer.compare(a.width,b.width);
     }
-    private static int compareType(MediaItem a,MediaItem b){
-        String left=sortSuffix(a),right=sortSuffix(b);
+    private static int compareTypeStrings(String left, String right){
         return left==null?(right==null?0:-1):right==null?1:left.compareToIgnoreCase(right);
     }
     private static String sortSuffix(MediaItem item){

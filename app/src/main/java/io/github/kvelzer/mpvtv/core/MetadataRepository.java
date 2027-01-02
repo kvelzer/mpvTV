@@ -37,8 +37,7 @@ public final class MetadataRepository implements ComponentCallbacks2 {
     private final LruCache<String,Details> cache=new LruCache<>(256);
     private final Map<String,Batch> pending=new HashMap<>();
     private final List<Listener> deliveries=new ArrayList<>();
-    private final ThreadPoolExecutor executor=new ThreadPoolExecutor(1,1,0,TimeUnit.MILLISECONDS,
-        new ArrayBlockingQueue<Runnable>(32),task->new Thread(task,"media-metadata"));
+    private final ThreadPoolExecutor executor;
     private static final class Details {
         final long duration;final int width,height;final float rate;
         Details(MediaItem item){duration=item.durationMs;width=item.width;height=item.height;rate=item.frameRate;}
@@ -51,32 +50,50 @@ public final class MetadataRepository implements ComponentCallbacks2 {
         final MediaItem item;final Cancellation token;final Callback callback;final boolean rateRequired;boolean invalidated;
         Listener(MediaItem item,Cancellation token,Callback callback,boolean rateRequired){this.item=item;this.token=token;this.callback=callback;this.rateRequired=rateRequired;}
     }
-    private static final class Batch {final List<Listener> listeners=new ArrayList<>();}
+    private static final class Batch {final List<Listener> listeners=new ArrayList<>();Runnable task;}
     MetadataRepository(Context context,Reader reader){this(context,reader,null);}
-    MetadataRepository(Context context,Reader reader,SourceReader source){this.context=context.getApplicationContext();this.reader=reader;this.sourceReader=source;this.context.registerComponentCallbacks(this);}
+    MetadataRepository(Context context,Reader reader,SourceReader source){
+        this.context=context.getApplicationContext();this.reader=reader;this.sourceReader=source;
+        this.executor=new ThreadPoolExecutor(1,1,15L,TimeUnit.SECONDS,
+            new ArrayBlockingQueue<Runnable>(32),task->{Thread t=new Thread(task,"media-metadata");t.setDaemon(true);return t;});
+        this.executor.allowCoreThreadTimeOut(true);
+        this.context.registerComponentCallbacks(this);
+    }
     private static String key(MediaItem item){return item.uri+"|"+item.modifiedMs+"|"+item.size;}
     public void request(MediaItem item,Cancellation token,Callback callback){request(item,token,callback,false);}
     public void requestWithFrameRate(MediaItem item,Cancellation token,Callback callback){request(item,token,callback,true);}
     private void request(MediaItem item,Cancellation token,Callback callback,boolean rateRequired){
-        String key=key(item)+(rateRequired?"|rate":"");Listener listener=new Listener(item,token,callback,rateRequired);Batch batch;
+        String key=key(item)+(rateRequired?"|rate":"");Listener listener=new Listener(item,token,callback,rateRequired);Batch batch;Runnable task;
         synchronized(pending){
             if(token.isCancelled())return;
             Details found=cache.get(key);if(found!=null){deliver(listener,found);return;}
             Batch old=pending.get(key);if(old!=null){old.listeners.add(listener);bindRemoval(key,old,listener);return;}
-            batch=new Batch();batch.listeners.add(listener);pending.put(key,batch);bindRemoval(key,batch,listener);
+            batch=new Batch();task=()->decode(item,key,batch,rateRequired);batch.task=task;
+            batch.listeners.add(listener);pending.put(key,batch);bindRemoval(key,batch,listener);
         }
-        try{executor.execute(()->decode(item,key,batch,rateRequired));}
+        try{executor.execute(task);}
         catch(RejectedExecutionException busy){finish(key,batch,null);}
     }
     private void bindRemoval(String key,Batch batch,Listener listener){listener.token.onCancel(()->{
-        synchronized(pending){if(pending.get(key)==batch){batch.listeners.remove(listener);if(batch.listeners.isEmpty())pending.remove(key);}}
+        Runnable toRemove=null;
+        synchronized(pending){if(pending.get(key)==batch){batch.listeners.remove(listener);if(batch.listeners.isEmpty()){pending.remove(key);toRemove=batch.task;}}}
+        if(toRemove!=null)executor.remove(toRemove);
     });}
     private void decode(MediaItem item,String key,Batch batch,boolean rateRequired){
         synchronized(pending){if(pending.get(key)!=batch)return;}
         Details details;
         try{
             Details base;synchronized(pending){base=cache.get(key(item));}
-            MediaItem result=base!=null?base.apply(item):reader==null?read(context,item):reader.read(item);
+            MediaItem result;
+            if(base!=null){
+                result=base.apply(item);
+                if(rateRequired&&reader==null&&result.frameRate<=0){
+                    float fps=platformFrameRate(context,item);
+                    if(fps>0)result=new MediaItem(result.uri,result.name,result.mimeType,result.parent,result.size,result.modifiedMs,result.durationMs,result.width,result.height,fps,result.file);
+                }
+            } else {
+                result=reader==null?read(context,item,rateRequired):reader.read(item);
+            }
             if(!sameVersion(result,item))result=item;
             SourceReader source=sourceReader;
             if(source!=null&&(rateRequired||result.durationMs==0||result.width==0||result.height==0)){
@@ -100,15 +117,20 @@ public final class MetadataRepository implements ComponentCallbacks2 {
     private void deliver(Listener listener,Details details){
         if(listener.token.isCancelled())return;
         synchronized(pending){deliveries.add(listener);}
-        main.post(()->{synchronized(pending){deliveries.remove(listener);
-            if(!listener.invalidated&&!listener.token.isCancelled())listener.callback.loaded(details==null?listener.item:details.apply(listener.item,listener.rateRequired));
-        }});
+        main.post(()->{
+            boolean active;
+            synchronized(pending){
+                deliveries.remove(listener);
+                active=!listener.invalidated&&!listener.token.isCancelled();
+            }
+            if(active)listener.callback.loaded(details==null?listener.item:details.apply(listener.item,listener.rateRequired));
+        });
     }
-    public void invalidate(android.net.Uri uri){String prefix=uri+"|";synchronized(pending){
+    public void invalidate(android.net.Uri uri){String prefix=uri+"|";List<Runnable> queued=new ArrayList<>();synchronized(pending){
         for(String key:cache.snapshot().keySet())if(key.startsWith(prefix))cache.remove(key);
-        for(String key:new ArrayList<>(pending.keySet()))if(key.startsWith(prefix))pending.remove(key);
+        for(String key:new ArrayList<>(pending.keySet()))if(key.startsWith(prefix)){Batch b=pending.remove(key);if(b!=null&&b.task!=null)queued.add(b.task);}
         for(Listener listener:deliveries)if(uri.equals(listener.item.uri))listener.invalidated=true;
-    }}
+    }for(Runnable task:queued)executor.remove(task);}
     private static boolean sameVersion(MediaItem value,MediaItem item){return value!=null&&value.uri.equals(item.uri)&&value.size==item.size&&value.modifiedMs==item.modifiedMs;}
     private static MediaItem merge(MediaItem base,MediaItem extra,boolean rateRequired){
         return new MediaItem(base.uri,base.name,base.mimeType,base.parent,base.size,base.modifiedMs,
@@ -116,18 +138,19 @@ public final class MetadataRepository implements ComponentCallbacks2 {
             base.height>0?base.height:extra.height,rateRequired&&extra.frameRate>0?extra.frameRate:base.frameRate>0?base.frameRate:extra.frameRate,base.file);
     }
     public MediaItem readBlocking(MediaItem item){
-        MediaItem base=read(context,item);SourceReader source=sourceReader;
+        MediaItem base=read(context,item,true);SourceReader source=sourceReader;
         if(source!=null)try{MediaItem extra=source.read(item,()->Thread.currentThread().isInterrupted());if(sameVersion(extra,item))return merge(base,extra,true);}catch(Exception ignored){}
         return base;
     }
     /** Blocking platform read shared with explicit MediaRepository metadata callers. Never invoke on the UI thread. */
-    static MediaItem read(Context context,MediaItem item){
+    static MediaItem read(Context context,MediaItem item){return read(context,item,true);}
+    static MediaItem read(Context context,MediaItem item,boolean readFrameRate){
         MediaMetadataRetriever retriever=new MediaMetadataRetriever();
         try{
             retriever.setDataSource(context,item.uri);float rate=0;
             if(Build.VERSION.SDK_INT>=23)try{String value=retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE);rate=value==null?0:Float.parseFloat(value);}catch(RuntimeException ignored){}
             if(Float.isNaN(rate)||Float.isInfinite(rate)||rate<0)rate=0;
-            if(rate<=0)rate=platformFrameRate(context,item);
+            if(readFrameRate&&rate<=0)rate=platformFrameRate(context,item);
             return new Details(item).apply(new MediaItem(item.uri,item.name,item.mimeType,item.parent,item.size,item.modifiedMs,
                 number(retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)),
                 (int)Math.min(Integer.MAX_VALUE,number(retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH))),

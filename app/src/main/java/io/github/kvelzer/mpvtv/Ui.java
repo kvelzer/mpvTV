@@ -24,6 +24,7 @@ import java.util.WeakHashMap;
 public final class Ui {
   private static final Map<View, int[]> SYSTEM_BAR_PADDING =
       Collections.synchronizedMap(new WeakHashMap<View, int[]>());
+  private static volatile Boolean cachedHardwareTv;
   private Ui() {}
   public interface Input {
     void accept(String value);
@@ -34,10 +35,14 @@ public final class Ui {
     UiModeManager um = (UiModeManager) c.getSystemService(Context.UI_MODE_SERVICE);
     if (um != null && um.getCurrentModeType() == Configuration.UI_MODE_TYPE_TELEVISION)
       return true;
+    Boolean hw = cachedHardwareTv;
+    if (hw != null) return hw;
     PackageManager pm = c.getPackageManager();
-    return pm != null && (pm.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+    boolean detected = pm != null && (pm.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
         || pm.hasSystemFeature(PackageManager.FEATURE_TELEVISION)
         || pm.hasSystemFeature("android.software.leanback_only"));
+    cachedHardwareTv = detected;
+    return detected;
   }
   public static int tvOverscanH(Context c) { return 0; }
   public static int tvOverscanV(Context c) { return 0; }

@@ -12,9 +12,12 @@ import android.system.Os;
 import android.system.OsConstants;
 import android.system.StructStat;
 import java.io.File;
+import java.util.regex.Pattern;
 
 /** Stat-backed library headers, separate from metadata reader descriptor proof. */
 public final class LibraryFileSnapshot {
+    private static final Pattern MEDIA_STORE_VIDEO_PATTERN =
+        Pattern.compile("/(external|external_primary)/video/media/[1-9][0-9]*");
     public final String path;
     public final long size, modifiedMs;
     private final long device, inode, modifiedSeconds;
@@ -34,7 +37,7 @@ public final class LibraryFileSnapshot {
     static boolean mediaStoreVideo(Uri uri) {
         return "content".equals(uri.getScheme()) && "media".equals(uri.getAuthority())
             && uri.getQuery() == null && uri.getFragment() == null && uri.getPath() != null
-            && uri.getPath().matches("/(external|external_primary)/video/media/[1-9][0-9]*");
+            && MEDIA_STORE_VIDEO_PATTERN.matcher(uri.getPath()).matches();
     }
 
     boolean matchesMediaRow(String rowPath, String name, long bytes, long modified) throws java.io.IOException {

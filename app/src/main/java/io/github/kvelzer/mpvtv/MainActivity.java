@@ -67,7 +67,12 @@ public final class MainActivity extends Activity {
     private final Set<String> selectedFolders = new HashSet<>();
     private boolean selectionMode;
     private final Set<Cancellation> thumbnailRequests = new HashSet<>();
-    private final Map<Uri, PlaybackStateStore.State> rowStates = new HashMap<>();
+    private final Map<Uri, PlaybackStateStore.MarkerState> rowMarkers = new HashMap<>();
+    private Set<String> renderFields = Collections.emptySet();
+    private int renderNewBadgeDays = 7;
+    private long renderNowMs;
+    private boolean renderGrid;
+    private int renderTextPrimary, renderTextSecondary;
     private final ArrayList<String> folderTrail = new ArrayList<>();
     private LibrarySortSettings sorting;
     private MediaItem lastPlayedItem;
@@ -338,8 +343,9 @@ public final class MainActivity extends Activity {
             loading=false;libraryWarning="Library refresh was not started because other file operations are still running. Wait, then retry Refresh manually.";render();
         }
     }
-    private PlaybackStateStore.State state(Uri uri) {
-        PlaybackStateStore.State state=rowStates.get(uri); if(state==null) { state=states.read(uri); rowStates.put(uri,state); } return state;
+    private PlaybackStateStore.MarkerState markerState(Uri uri) {
+        PlaybackStateStore.MarkerState value = rowMarkers.get(uri);
+        return value == null ? PlaybackStateStore.MarkerState.EMPTY : value;
     }
     private String focusedRowKey() {
         // Preferences may already point at the other view. The visible adapter
@@ -360,40 +366,52 @@ public final class MainActivity extends Activity {
         lastFocusedRowKey = focusKey;
         focusGeneration++;
         sortMetadata.cancel();
-        rows.clear(); rowStates.clear();
+        rows.clear(); rowMarkers.clear();
+        renderGrid = states.grid();
+        renderTextPrimary = Ui.textPrimary(this);
+        renderTextSecondary = Ui.textSecondary(this);
         // A recreated Activity can render while another worker owns the writer gate.
         // Its busy screen publishes no media and must not read/migrate gated settings.
         if(directoryBusy){
             navigateUp.setVisibility(View.GONE);navigateUp.setContentDescription("Navigate up");
             title.setText(getString(R.string.app_name));
             notice.setText(libraryWarning.isEmpty()?"Checking folder operation…":libraryWarning);notice.setVisibility(View.VISIBLE);
-            list.setVisibility(states.grid()?View.GONE:View.VISIBLE);grid.setVisibility(states.grid()?View.VISIBLE:View.GONE);
+            list.setVisibility(renderGrid?View.GONE:View.VISIBLE);grid.setVisibility(renderGrid?View.VISIBLE:View.GONE);
             adapter.notifyDataSetChanged();return;
         }
         if(selectedCount()>0)selectionMode=true;
-        List<MediaItem> filtered=MediaRepository.filter(media,query); MediaRepository.Sort sort=sorting.selected();
-        List<MediaItem> scope=new ArrayList<>();
-        for(MediaItem item:filtered) if(folder==null || !query.isEmpty() || folder.equals(item.parent)
-            || states.libraryView()==1 && treeChild(folder,item.parent)!=null)scope.add(item);
-        lastPlayedItem=MediaRepository.lastPlayed(scope,this::state);
-        boolean globalOverride=!preferences.getBoolean("play_last_in_folder",true)
-            && (!query.isEmpty() || states.libraryView()==1 || folder!=null);
-        Uri candidate=lastPlayedItem==null?null:lastPlayedItem.uri;
-        if(globalOverride){Uri global=states.lastPlayedUri();if(global!=null)candidate=global;}
-        lastPlayedUri=candidate;
-        PlaybackStateStore.State candidateState=candidate==null?null:state(candidate);
-        lastPlayedThreshold=candidateState==null?Long.MIN_VALUE:
-            LibraryMarkers.badgeThreshold(candidateState.lastWatchMs,candidateState.finishedMs);
-        MediaRepository.sort(filtered,sort,sorting.comparisonAscending(sort),this::state,
-            states.integerPreference("new_badge_days",7),System.currentTimeMillis(),lastPlayedThreshold);
-        if(states.libraryView()==1 && query.isEmpty())treeRows(filtered);
-        else if(folder==null && states.libraryView()==0 && query.isEmpty()) {
-            for(Map.Entry<String,List<MediaItem>> entry:MediaRepository.folders(filtered).entrySet()) {
-                int count=entry.getValue().size();
-                rows.add(new Row(folderLabel(entry.getKey()),count+(count==1?" video":" videos"),entry.getKey(),null));
-            }
-            sortFolderRows();
-        } else for(MediaItem item:filtered) if(folder==null || !query.isEmpty() || folder.equals(item.parent))rows.add(mediaRow(item));
+        int viewMode = states.libraryView();
+        MediaRepository.Sort sort = sorting.selected();
+        boolean sortAsc = sorting.ascending(sort);
+        boolean cmpAsc = sorting.comparisonAscending(sort);
+        renderFields = libraryFields();
+        renderNewBadgeDays = states.integerPreference("new_badge_days", 7);
+        renderNowMs = System.currentTimeMillis();
+        DateFormat dateFormat = renderFields.contains("date") ? DateFormat.getDateInstance() : null;
+        List<MediaItem> scope = LibraryPlanner.visibleScope(media, documentFolders, viewMode, folder, query);
+        rowMarkers.putAll(states.readMarkerStates(scope));
+        boolean globalOverride = !preferences.getBoolean("play_last_in_folder", true)
+            && (!query.isEmpty() || viewMode == 1 || folder != null);
+        Uri globalUri = globalOverride ? states.lastPlayedUri() : null;
+        if (globalUri != null && !rowMarkers.containsKey(globalUri)) {
+            PlaybackStateStore.MarkerState gm = states.readMarkerState(globalUri);
+            if (gm != PlaybackStateStore.MarkerState.EMPTY) rowMarkers.put(globalUri, gm);
+        }
+        LibraryPlanner.Plan plan = LibraryPlanner.planFromScope(
+            scope, documentFolders, viewMode, folder, query,
+            sort, sortAsc, cmpAsc, this::markerState,
+            globalOverride, globalUri, renderNewBadgeDays, renderNowMs,
+            this::folderLabel, this::treeRoot);
+        lastPlayedItem = plan.lastPlayed.scopedItem;
+        lastPlayedUri = plan.lastPlayed.candidateUri;
+        lastPlayedThreshold = plan.lastPlayed.badgeThreshold;
+        for (LibraryPlanner.FolderEntry entry : plan.folders) {
+            rows.add(new Row(entry.label, entry.description, entry.path, null));
+        }
+        boolean showWatchedField = renderFields.contains("state");
+        for (MediaItem item : plan.items) {
+            rows.add(new Row(item.name, mediaInfo(item, renderFields, showWatchedField && markerState(item.uri).watched, dateFormat), null, item));
+        }
         Set<Uri> visibleMedia=new HashSet<>();Set<String> visibleFolders=new HashSet<>();
         for(Row row:rows)if(row.item!=null)visibleMedia.add(row.item.uri);else visibleFolders.add(row.folder);
         int previousCount=selectedCount();selected.retainAll(visibleMedia);selectedFolders.retainAll(visibleFolders);
@@ -406,9 +424,9 @@ public final class MainActivity extends Activity {
         else notice.setVisibility(View.GONE);
         if (lastButton != null)
             lastButton.setVisibility(preferences.getBoolean("library_show_fab", true) ? View.VISIBLE : View.GONE);
-        list.setVisibility(states.grid()?View.GONE:View.VISIBLE); grid.setVisibility(states.grid()?View.VISIBLE:View.GONE); adapter.notifyDataSetChanged();
+        list.setVisibility(renderGrid?View.GONE:View.VISIBLE); grid.setVisibility(renderGrid?View.VISIBLE:View.GONE); adapter.notifyDataSetChanged();
         restoreFocus();
-        if(!loading&&!activityStopped)enrichSortRows(sort,sorting.ascending(sort));
+        if(!loading&&!activityStopped)enrichSortRows(sort,sortAsc);
     }
     private void restoreFocus() {
         final int generation = ++focusGeneration;
@@ -445,13 +463,13 @@ public final class MainActivity extends Activity {
         if(sort!=MediaRepository.Sort.DURATION&&sort!=MediaRepository.Sort.RESOLUTION&&sort!=MediaRepository.Sort.FRAME_RATE)return;
         final ArrayList<MediaItem> inputs=new ArrayList<>();
         final ArrayList<Row> folders=new ArrayList<>();
-        final Set<String> fields=libraryFields();final Set<Uri> watched=new HashSet<>();
+        final Set<String> fields=renderFields;final Set<Uri> watched=new HashSet<>();
         for(Row row:rows)if(row.item==null)folders.add(row);else{
-            inputs.add(row.item);PlaybackStateStore.State value=rowStates.get(row.item.uri);
+            inputs.add(row.item);PlaybackStateStore.MarkerState value=rowMarkers.get(row.item.uri);
             if(value!=null&&value.watched)watched.add(row.item.uri);
         }
-        final Map<Uri,PlaybackStateStore.State> capturedStates=new HashMap<>(rowStates);
-        final int newDays=states.integerPreference("new_badge_days",7);final long now=System.currentTimeMillis(),threshold=lastPlayedThreshold;
+        final Map<Uri,PlaybackStateStore.MarkerState> capturedMarkers=new HashMap<>(rowMarkers);
+        final int newDays=renderNewBadgeDays;final long now=renderNowMs,threshold=lastPlayedThreshold;
         sortNeedsFrameRate=sort==MediaRepository.Sort.RESOLUTION||sort==MediaRepository.Sort.FRAME_RATE;
         final boolean rateRequired=sortNeedsFrameRate;
         sortMetadata.start(inputs,sort==MediaRepository.Sort.DURATION?1:sort==MediaRepository.Sort.RESOLUTION?2:4,
@@ -465,68 +483,35 @@ public final class MainActivity extends Activity {
                     MediaItem value=replacements.get(media.get(i));if(value!=null)media.set(i,value);
                 }
                 ArrayList<MediaItem> ordered=new ArrayList<>(values);
-                MediaRepository.sort(ordered,sort,ascending,uri->{PlaybackStateStore.State value=capturedStates.get(uri);return value==null?new PlaybackStateStore.State():value;},newDays,now,threshold);
-                        lastFocusedRowKey = focusedRowKey();
+                MediaRepository.sortByMarkers(ordered,sort,ascending,
+                    uri->{PlaybackStateStore.MarkerState value=capturedMarkers.get(uri);return value==null?PlaybackStateStore.MarkerState.EMPTY:value;},
+                    newDays,now,threshold);
+                lastFocusedRowKey = focusedRowKey();
+                DateFormat dateFormat = fields.contains("date") ? DateFormat.getDateInstance() : null;
                 rows.clear();rows.addAll(folders);
-                for(MediaItem item:ordered)rows.add(new Row(item.name,mediaInfo(item,fields,watched.contains(item.uri)),null,item));
+                for(MediaItem item:ordered)rows.add(new Row(item.name,mediaInfo(item,fields,watched.contains(item.uri),dateFormat),null,item));
                 adapter.notifyDataSetChanged();
                 restoreFocus();
             });
     }
     private Set<String> libraryFields(){return new HashSet<>(preferences.getStringSet("library_fields",new HashSet<>(Arrays.asList("duration","size"))));}
-    private Row mediaRow(MediaItem item) {
-        Set<String> fields=libraryFields();
-        return new Row(item.name,mediaInfo(item,fields,fields.contains("state")&&state(item.uri).watched),null,item);
-    }
-    private static String mediaInfo(MediaItem item,Set<String> fields,boolean watched) {
-        List<String> info=new ArrayList<>();
+    private static String mediaInfo(MediaItem item,Set<String> fields,boolean watched,DateFormat dateFormat) {
+        List<String> info=new ArrayList<>(4);
         if(fields.contains("size"))info.add(Ui.size(item.size));
         if(fields.contains("duration") && item.durationMs>0)info.add(Ui.time(item.durationMs));
         if(fields.contains("resolution") && item.width>0 && item.height>0)info.add(item.width+" × "+item.height);
-        if(fields.contains("date") && item.modifiedMs>0)info.add(DateFormat.getDateInstance().format(new Date(item.modifiedMs)));
+        if(fields.contains("date") && item.modifiedMs>0)info.add((dateFormat!=null?dateFormat:DateFormat.getDateInstance()).format(new Date(item.modifiedMs)));
         if(fields.contains("type"))info.add(item.mimeType);
         if(fields.contains("state"))info.add(watched?"Watched":"Unwatched");
         return TextUtils.join(" · ",info);
     }
     private void invalidateMedia(Uri uri){thumbnails.invalidate(uri);metadata.invalidate(uri);}
-    private void treeRows(List<MediaItem> items) {
-        ArrayList<String> parents=new ArrayList<>();for(MediaItem item:items)parents.add(item.parent);
-        FilesystemFolders filesystem=new FilesystemFolders(parents);
-        LinkedHashMap<String,Integer> children=new LinkedHashMap<>(); List<MediaItem> direct=new ArrayList<>();
-        for(MediaItem item:items) {
-            if(folder==null) {
-                String root;
-                if(item.parent.startsWith("content:"))root=treeRoot(item.parent);
-                else if(filesystem.commonParent()!=null) {
-                    if(item.parent.equals(filesystem.commonParent())){direct.add(item);continue;}
-                    root=treeChild(filesystem.commonParent(),item.parent);
-                } else root=item.parent;
-                if(root!=null)children.put(root,children.containsKey(root)?children.get(root)+1:1);continue;
-            }
-            if(item.parent.equals(folder))direct.add(item);
-            else { String child=treeChild(folder,item.parent); if(child!=null)children.put(child,children.containsKey(child)?children.get(child)+1:1); }
-        }
-        for(Map.Entry<String,Integer> entry:children.entrySet())rows.add(new Row(folderLabel(entry.getKey()),
-            entry.getKey().startsWith("/")?filesystem.description(entry.getKey(),true):entry.getValue()+" videos",entry.getKey(),null));
-        sortFolderRows();
-        for(MediaItem item:direct)rows.add(mediaRow(item));
-    }
-    private void sortFolderRows() {
-        if(sorting.selected()!=MediaRepository.Sort.NAME)return;
-        final boolean ascending=sorting.ascending(MediaRepository.Sort.NAME);
-        Collections.sort(rows,(left,right)-> {
-            int value=MediaRepository.naturalCompare(left.title,right.title);
-            return ascending?value:-value;
-        });
-    }
     private String treeRoot(String parent) {
         if(parent.startsWith("content:"))try { Uri uri=Uri.parse(parent); return DocumentsContract.buildDocumentUriUsingTree(uri,DocumentsContract.getTreeDocumentId(uri)).toString(); }catch(IllegalArgumentException ignored) { return parent; }
         String external=Environment.getExternalStorageDirectory().getPath(); return parent.equals(external)||parent.startsWith(external+"/")?external:parent;
     }
     private String treeChild(String current,String parent) {
-        if(current.startsWith("content:") || parent.startsWith("content:"))return documentFolders.child(current,parent);
-        if(!parent.startsWith(current+File.separator))return null; String suffix=parent.substring(current.length()+1); int slash=suffix.indexOf(File.separatorChar);
-        return new File(current,slash<0?suffix:suffix.substring(0,slash)).getPath();
+        return LibraryPlanner.treeChild(current, parent, documentFolders);
     }
     private String folderLabel(String path) {
         if(path==null)return getString(R.string.app_name);
@@ -593,6 +578,13 @@ public final class MainActivity extends Activity {
     }
     private void launch(Uri uri,String name,String decoder,ArrayList<String> queue) {
         if(directoryBusy||recoveryNeeded()){Ui.message(this,"Finish folder recovery before starting playback");return;}
+        // Stop library background probes/thumbnails/scans immediately so playback starts uncontended.
+        cancelProperties();
+        if(sortMetadata!=null)sortMetadata.cancel();
+        for(Cancellation token:thumbnailRequests)token.cancel();
+        thumbnailRequests.clear();
+        if(scan!=null)scan.cancel();
+        if(scanTask!=null)scanTask.cancel(true);
         states.rememberMedia(uri,states.read(uri),name,false);
         Intent intent=new Intent(this,PlayerActivity.class).setData(uri).putExtra("title",name).putExtra("decoder",decoder).putStringArrayListExtra("queue",queue).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
         PlaybackContext.fromMedia(media,queue,uri).apply(intent,uri);
@@ -805,28 +797,44 @@ public final class MainActivity extends Activity {
         if(!LibrarySearch.canSubmit(value))return;
         states.recordHistory("search_history",value);query=value;clearSelection();closeSearch();render();
     }
+    private static final class SuggestionHolder {
+        final LinearLayout row;
+        final TextView text;
+        final IconView refine;
+        final boolean tv;
+        SuggestionHolder(LinearLayout row, TextView text, IconView refine, boolean tv) {
+            this.row = row; this.text = text; this.refine = refine; this.tv = tv;
+        }
+    }
     private final class SearchSuggestions extends BaseAdapter implements Filterable {
         private List<String> values=Collections.emptyList();private final List<String> names;
         SearchSuggestions(){TreeSet<String> unique=new TreeSet<>(String.CASE_INSENSITIVE_ORDER);for(MediaItem item:media)unique.add(item.name);names=new ArrayList<>(unique);}
         public int getCount(){return values.size();}public String getItem(int at){return values.get(at);}public long getItemId(int at){return at;}
         public View getView(int at,View recycled,ViewGroup parent){
             final String suggestion=getItem(at);
-            boolean tv = Ui.isTelevision(MainActivity.this);
-            LinearLayout row=new LinearLayout(MainActivity.this);row.setOrientation(LinearLayout.HORIZONTAL);row.setGravity(Gravity.CENTER_VERTICAL);row.setMinimumHeight(Ui.dp(MainActivity.this,56));
-            TextView text=Ui.text(MainActivity.this,suggestion,18,Ui.textPrimary(MainActivity.this));text.setGravity(Gravity.CENTER_VERTICAL);text.setPadding(Ui.dp(MainActivity.this,24),0,Ui.dp(MainActivity.this,12),0);
+            boolean tv = appliedTvMode;
+            SuggestionHolder h = recycled != null && recycled.getTag() instanceof SuggestionHolder ? (SuggestionHolder) recycled.getTag() : null;
+            if (h == null || h.tv != tv) {
+                LinearLayout row=new LinearLayout(MainActivity.this);row.setOrientation(LinearLayout.HORIZONTAL);row.setGravity(Gravity.CENTER_VERTICAL);row.setMinimumHeight(Ui.dp(MainActivity.this,56));
+                TextView text=Ui.text(MainActivity.this,"",18,Ui.textPrimary(MainActivity.this));text.setGravity(Gravity.CENTER_VERTICAL);text.setPadding(Ui.dp(MainActivity.this,24),0,Ui.dp(MainActivity.this,12),0);
+                if (!tv) Ui.makeFocusable(text,6,0x00000000);
+                row.addView(text,new LinearLayout.LayoutParams(0,-2,1));
+                IconView refine = null;
+                if (!tv) {
+                    refine=new IconView(MainActivity.this,"Refine",Ui.rowIconColor(MainActivity.this));refine.setContentDescription("Refine query");
+                    Ui.makeFocusable(refine,6,0x00000000);
+                    row.addView(refine,new LinearLayout.LayoutParams(Ui.dp(MainActivity.this,48),Ui.dp(MainActivity.this,56)));
+                }
+                h = new SuggestionHolder(row, text, refine, tv);
+                row.setTag(h);
+            }
+            h.text.setText(suggestion);
             if (!tv) {
-                Ui.makeFocusable(text,6,0x00000000);
                 View.OnClickListener choose=v->{search.setText(suggestion,false);search.dismissDropDown();submitSearch(suggestion);};
-                row.setOnClickListener(choose);text.setOnClickListener(choose);
+                h.row.setOnClickListener(choose);h.text.setOnClickListener(choose);
+                h.refine.setOnClickListener(v->{search.setText(suggestion,true);search.setSelection(search.length());search.requestFocus();showSearchSuggestions();});
             }
-            row.addView(text,new LinearLayout.LayoutParams(0,-2,1));
-            if (!tv) {
-                IconView refine=new IconView(MainActivity.this,"Refine",Ui.rowIconColor(MainActivity.this));refine.setContentDescription("Refine query");
-                Ui.makeFocusable(refine,6,0x00000000);
-                refine.setOnClickListener(v->{search.setText(suggestion,true);search.setSelection(search.length());search.requestFocus();showSearchSuggestions();});
-                row.addView(refine,new LinearLayout.LayoutParams(Ui.dp(MainActivity.this,48),Ui.dp(MainActivity.this,56)));
-            }
-            return row;
+            return h.row;
         }
         private final Filter filter=new Filter(){
             protected FilterResults performFiltering(CharSequence constraint){String draft=constraint==null?"":constraint.toString();List<String> rows=new ArrayList<>();
@@ -847,7 +855,28 @@ public final class MainActivity extends Activity {
     private Uri lastPlayedUri;
     private void playLast() {
         if(loading){Ui.message(this,"Loading videos…");return;}
-        render();
+        if(directoryBusy||recoveryNeeded()){Ui.message(this,"Finish folder recovery before starting playback");return;}
+        int viewMode = states.libraryView();
+        List<MediaItem> scope = LibraryPlanner.visibleScope(media, documentFolders, viewMode, folder, query);
+        Map<Uri, PlaybackStateStore.MarkerState> scopeMarkers = states.readMarkerStates(scope);
+        boolean globalOverride = !preferences.getBoolean("play_last_in_folder", true)
+            && (!query.isEmpty() || viewMode == 1 || folder != null);
+        Uri globalUri = globalOverride ? states.lastPlayedUri() : null;
+        if (globalUri != null && !scopeMarkers.containsKey(globalUri)) {
+            PlaybackStateStore.MarkerState gm = states.readMarkerState(globalUri);
+            if (gm != PlaybackStateStore.MarkerState.EMPTY) {
+                scopeMarkers = new HashMap<>(scopeMarkers);
+                scopeMarkers.put(globalUri, gm);
+            }
+        }
+        final Map<Uri, PlaybackStateStore.MarkerState> finalMarkers = scopeMarkers;
+        LibraryPlanner.LastPlayedResolution res = LibraryPlanner.resolveLastPlayed(
+            scope,
+            uri -> { PlaybackStateStore.MarkerState v = finalMarkers.get(uri); return v == null ? PlaybackStateStore.MarkerState.EMPTY : v; },
+            globalOverride, globalUri);
+        lastPlayedItem = res.scopedItem;
+        lastPlayedUri = res.candidateUri;
+        lastPlayedThreshold = res.badgeThreshold;
         if(lastPlayedUri==null){Ui.message(this,"No video has been played yet");return;}
         String name=lastPlayedItem!=null && lastPlayedItem.uri.equals(lastPlayedUri)?lastPlayedItem.name:
             preferences.getString("media_title:"+lastPlayedUri,"Video");
@@ -1062,13 +1091,13 @@ public final class MainActivity extends Activity {
     private long readNavigationGeneration() {try{return DirectoryRenameCoordinator.navigationGeneration(preferences);}catch(ClassCastException malformed){return -1;}}
     private void syncNavigation() {
         long current=readNavigationGeneration();if(current==navigationGeneration)return;navigationGeneration=current;
-        folder=null;folderTrail.clear();clearSelection();pendingSources.clear();rowStates.clear();lastPlayedItem=null;lastPlayedUri=null;
+        folder=null;folderTrail.clear();clearSelection();pendingSources.clear();rowMarkers.clear();lastPlayedItem=null;lastPlayedUri=null;
     }
     private void beginDirectoryWork() {
         sortMetadata.cancel();
         directoryBusy=true;if(scan!=null)scan.cancel();if(scanTask!=null)scanTask.cancel(true);
         for(Cancellation token:thumbnailRequests)token.cancel();thumbnailRequests.clear();
-        media.clear();rows.clear();rowStates.clear();documentFolders=DocumentFolders.empty();clearSelection();
+        media.clear();rows.clear();rowMarkers.clear();documentFolders=DocumentFolders.empty();clearSelection();
         loading=false;libraryWarning="Checking folder operation…";render();
     }
     private void endDirectoryWork(DirectoryRenameCoordinator.Outcome outcome,FolderDeleteExecutor.Result deleted,FolderRecoveryCoordinator.Snapshot snapshot,String failure,boolean explicit) {
@@ -1476,40 +1505,58 @@ public final class MainActivity extends Activity {
         public View getView(int position,View reusable,ViewGroup parent) {
             Row row=rows.get(position);Holder holder=reusable!=null && reusable.getTag() instanceof Holder?(Holder)reusable.getTag():null;
             if(holder!=null && holder.request!=null){holder.request.cancel();thumbnailRequests.remove(holder.request);holder.request=null;}
-            if(holder==null || holder.grid!=states.grid())holder=new Holder(states.grid());
+            boolean gridMode = renderGrid;
+            if(holder==null || holder.grid!=gridMode)holder=new Holder(gridMode);
             holder.key = rowKey(row);
-            boolean tv = Ui.isTelevision(MainActivity.this);
+            boolean tv = appliedTvMode;
             if (!(holder.grid && tv)) {
                 holder.view.setOnClickListener(v -> activateRow(row));holder.view.setOnLongClickListener(v -> longClickRow(row));
             }
             boolean rowSelected=isSelected(row);updateRowSelection(holder.view,row.title,rowSelected);holder.name.setText(row.title);holder.info.setText(row.info);
-            holder.image.setImageBitmap(null);holder.image.setTag(row.item==null?null:row.item.uri);holder.folderIcon.setVisibility(row.item==null?View.VISIBLE:View.GONE);
+            holder.image.setTag(row.item==null?null:row.item.uri);holder.folderIcon.setVisibility(row.item==null?View.VISIBLE:View.GONE);
             holder.more.setContentDescription("More options for "+row.title);
             boolean showMore = !selectionMode && !(holder.grid && tv) && (row.item != null || tv);
             holder.more.setVisibility(showMore ? View.VISIBLE : View.GONE);
             if (showMore) holder.more.setOnClickListener(v -> rowMenu(row));
             holder.duration.setVisibility(View.GONE);holder.tag.setVisibility(View.GONE);holder.last.setVisibility(View.GONE);
             if(row.item!=null) {
-                PlaybackStateStore.State state=state(row.item.uri);holder.name.setTextColor(state.watched?Ui.textSecondary(MainActivity.this):Ui.textPrimary(MainActivity.this));
+                PlaybackStateStore.MarkerState state=markerState(row.item.uri);
+                holder.name.setTextColor(state.watched?renderTextSecondary:renderTextPrimary);
                 if(state.lastWatchMs>0 && state.lastWatchMs==lastPlayedThreshold){holder.last.setText("Last played");holder.last.setVisibility(View.VISIBLE);}
-                int days=states.integerPreference("new_badge_days",7);
                 if(LibraryMarkers.isNew(state.watched,state.lastWatchMs,state.finishedMs,
-                    state.fileTimeOverrideMs,row.item.modifiedMs,days,System.currentTimeMillis()))holder.tag.setVisibility(View.VISIBLE);
+                    state.fileTimeOverrideMs,row.item.modifiedMs,renderNewBadgeDays,renderNowMs))holder.tag.setVisibility(View.VISIBLE);
                 if(row.item.durationMs>0){holder.duration.setText(Ui.time(row.item.durationMs));holder.duration.setVisibility(View.VISIBLE);}
-                final Holder target=holder;
-                holder.request=new Cancellation();thumbnailRequests.add(holder.request);
-                thumbnails.request(row.item,Ui.dp(MainActivity.this,holder.grid?180:96),Ui.dp(MainActivity.this,holder.grid?110:56),holder.request,
-                    image -> {if(!destroyed && row.item.uri.equals(target.image.getTag()))target.image.setImageBitmap(image);});
-                if(row.item.durationMs==0||row.item.width==0||row.item.height==0){
-                    final Set<String> fields=libraryFields();final boolean watched=state.watched;final Cancellation token=holder.request;
-                    metadata.request(row.item,token,value->{
-                        if(destroyed||directoryBusy||token.isCancelled()||target.request!=token||!row.item.uri.equals(target.image.getTag()))return;
-                        target.info.setText(mediaInfo(value,fields,watched));
-                        if(value.durationMs>0){target.duration.setText(Ui.time(value.durationMs));target.duration.setVisibility(View.VISIBLE);}
-                    });
+                int thumbW = Ui.dp(MainActivity.this, holder.grid ? 180 : 96);
+                int thumbH = Ui.dp(MainActivity.this, holder.grid ? 110 : 56);
+                Bitmap cachedThumb = thumbnails.getCached(row.item, thumbW, thumbH);
+                boolean needsMetadata = row.item.durationMs == 0 || row.item.width == 0 || row.item.height == 0;
+                if (cachedThumb != null) {
+                    holder.image.setImageBitmap(cachedThumb);
+                } else {
+                    holder.image.setImageBitmap(null);
+                }
+                if (cachedThumb == null || needsMetadata) {
+                    final Holder target = holder;
+                    final Cancellation token = holder.request = new Cancellation();
+                    thumbnailRequests.add(token);
+                    if (cachedThumb == null) {
+                        thumbnails.request(row.item, thumbW, thumbH, token,
+                            image -> { if (!destroyed && row.item.uri.equals(target.image.getTag())) target.image.setImageBitmap(image); });
+                    }
+                    if (needsMetadata) {
+                        final Set<String> fields = renderFields;
+                        final boolean watched = state.watched;
+                        final DateFormat dateFormat = fields.contains("date") ? DateFormat.getDateInstance() : null;
+                        metadata.request(row.item, token, value -> {
+                            if (destroyed || directoryBusy || token.isCancelled() || target.request != token || !row.item.uri.equals(target.image.getTag())) return;
+                            target.info.setText(mediaInfo(value, fields, watched, dateFormat));
+                            if (value.durationMs > 0) { target.duration.setText(Ui.time(value.durationMs)); target.duration.setVisibility(View.VISIBLE); }
+                        });
+                    }
                 }
             } else {
-                holder.name.setTextColor(Ui.textPrimary(MainActivity.this));
+                holder.image.setImageBitmap(null);
+                holder.name.setTextColor(renderTextPrimary);
             }
             return holder.view;
         }
