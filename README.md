@@ -57,7 +57,7 @@ export MPVTV_RELEASE_KEY_ALIAS=mpvtv
 export MPVTV_RELEASE_STORE_PASSWORD='...'
 # Optional if key password differs:
 export MPVTV_RELEASE_KEY_PASSWORD='...'
-bash scripts/build-android.sh --release --version-name 1.0.3 --version-code 10003
+bash scripts/build-android.sh --release --version-name 1.0.4 --version-code 10004
 ```
 
 4. Verify the packaged APK:
@@ -69,7 +69,7 @@ python3 scripts/verify-apk.py build/app/app-release.apk --output work/verify/rel
 5. Generate a deterministic GPLv3 Corresponding Source archive:
 
 ```bash
-python3 scripts/package-source.py --frozen --name mpvtv-corresponding-source-1.0.3
+python3 scripts/package-source.py --frozen --name mpvtv-corresponding-source-1.0.4
 ```
 
 ## Tests

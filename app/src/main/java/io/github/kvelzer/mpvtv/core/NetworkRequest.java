@@ -12,7 +12,7 @@ import java.util.TreeMap;
 
 /** Per-open HTTP options. Credentials are kept in memory, outside playback snapshots. */
 public final class NetworkRequest {
-    public static final String DEFAULT_AGENT = "mpvTVPlayer/1.0.3";
+    public static final String DEFAULT_AGENT = "mpvTVPlayer/1.0.4";
     public final String url;
     public final Map<String, String> headers;
     private NetworkRequest(String url, Map<String, String> headers) {

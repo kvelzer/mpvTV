@@ -8,8 +8,8 @@ check_only=false
 platform_only=false
 with_mpv=false
 release=false
-version_name="1.0.3"
-version_code="10003"
+version_name="1.0.4"
+version_code="10004"
 engine_prefix_arg=""
 module_arg="$project_dir/app"
 while [[ $# -gt 0 ]]; do

@@ -169,7 +169,7 @@ def main():
     mode.add_argument("--dry-run", action="store_true", help="verify and inventory; write no source archive")
     mode.add_argument("--frozen", action="store_true", help="create deterministic Corresponding Source archive")
     parser.add_argument("--output-dir", type=Path, default=ROOT / "build/source")
-    parser.add_argument("--name", default="mpvtv-corresponding-source-1.0.3")
+    parser.add_argument("--name", default="mpvtv-corresponding-source-1.0.4")
     parser.add_argument("--source-only", action="store_true",
                         help="Verify upstream sources and committed notices without requiring previous build directories")
     args = parser.parse_args()
