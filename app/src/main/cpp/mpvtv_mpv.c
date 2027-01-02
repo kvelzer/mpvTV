@@ -17,6 +17,7 @@
 #include "mpvtv_region.h"
 #include <errno.h>
 #include <inttypes.h>
+#include <math.h>
 
 /* The rendering thread uses only render APIs. It never waits for a client API
    caller or holds our mutex while rendering; advanced-control forbids that cycle. */
@@ -188,6 +189,9 @@ static const char *const observed_properties[] = {
 #define TRACKS_OBSERVER 0x2000
 
 typedef struct {
+    pthread_mutex_t cache_mutex;
+    uint64_t cache_seq;
+    uint64_t prop_seq[OBSERVED_COUNT];
     char *cached[OBSERVED_COUNT];
     char *configured_vo;
     char last_error_log[256];
@@ -200,6 +204,16 @@ typedef struct {
     SoftwareVideo *software;
     ANativeWindow *pending_window;
 } MpvTvPlayer;
+
+static void update_cached_property(MpvTvPlayer *state, size_t index, const char *value) {
+    char *copy = value ? strdup(value) : NULL;
+    pthread_mutex_lock(&state->cache_mutex);
+    free(state->cached[index]);
+    state->cached[index] = copy;
+    state->cache_seq++;
+    state->prop_seq[index] = state->cache_seq;
+    pthread_mutex_unlock(&state->cache_mutex);
+}
 
 static MpvTvPlayer *player(jlong handle) {
     return (MpvTvPlayer *)(intptr_t)handle;
@@ -316,20 +330,26 @@ Java_io_github_kvelzer_mpvtv_player_MpvEngine_nativeCreate(JNIEnv *env, jobject 
     MpvTvPlayer *state = calloc(1, sizeof(*state));
     if (!state)
         return 0;
+    if (pthread_mutex_init(&state->cache_mutex, NULL) != 0) {
+        free(state);
+        return 0;
+    }
     state->configured_vo = strdup("gpu");
     if (!state->configured_vo) {
+        pthread_mutex_destroy(&state->cache_mutex);
         free(state);
         return 0;
     }
     state->mpv = mpv_create();
     if (!state->mpv) {
         free(state->configured_vo);
+        pthread_mutex_destroy(&state->cache_mutex);
         free(state);
         return 0;
     }
     state->region=mpvtv_region_new();
     if(!state->region || mpv_stream_cb_add_ro(state->mpv,"mpvtv-region",state->region,region_open)<0) {
-        mpv_terminate_destroy(state->mpv);mpvtv_region_free(state->region);free(state->configured_vo);free(state);return 0;
+        mpv_terminate_destroy(state->mpv);mpvtv_region_free(state->region);free(state->configured_vo);pthread_mutex_destroy(&state->cache_mutex);free(state);return 0;
     }
     mpv_request_log_messages(state->mpv, "info");
     mpv_set_option_string(state->mpv, "config", "no");
@@ -504,9 +524,7 @@ Java_io_github_kvelzer_mpvtv_player_MpvEngine_nativeSet(JNIEnv *env, jobject ins
     if (error >= 0 && state->cache_mode) {
         for (size_t i = 0; i < OBSERVED_COUNT; i++) {
             if (strcmp(key, observed_properties[i]) == 0) {
-                char *copy = strdup(text);
-                free(state->cached[i]);
-                state->cached[i] = copy;
+                update_cached_property(state, i, text);
                 break;
             }
         }
@@ -570,7 +588,7 @@ Java_io_github_kvelzer_mpvtv_player_MpvEngine_nativeGet(JNIEnv *env, jobject ins
 }
 
 /* Values come only from accepted property changes and libmpv notifications.
-   Java serializes cache reads/polling; direct client reads use a separate lifetime lock. */
+   cache_mutex is a leaf lock (never held across libmpv or JNI calls). */
 JNIEXPORT jstring JNICALL
 Java_io_github_kvelzer_mpvtv_player_MpvEngine_nativeGetCached(JNIEnv *env, jobject instance, jlong handle, jstring name) {
     (void)instance;
@@ -580,15 +598,152 @@ Java_io_github_kvelzer_mpvtv_player_MpvEngine_nativeGetCached(JNIEnv *env, jobje
     const char *key = (*env)->GetStringUTFChars(env, name, NULL);
     if (!key)
         return NULL;
-    jstring result = NULL;
+    char *copy = NULL;
     for (size_t i = 0; i < OBSERVED_COUNT; i++) {
         if (strcmp(key, observed_properties[i]) == 0) {
-            if (state->cached[i]) result = standard_string(env, state->cached[i]);
+            pthread_mutex_lock(&state->cache_mutex);
+            if (state->cached[i]) copy = strdup(state->cached[i]);
+            pthread_mutex_unlock(&state->cache_mutex);
             break;
         }
     }
     (*env)->ReleaseStringUTFChars(env, name, key);
+    if (!copy)
+        return NULL;
+    jstring result = standard_string(env, copy);
+    free(copy);
     return result;
+}
+
+static double parse_cached_double(const char *s) {
+    if (!s || !s[0]) return (double)NAN;
+    char *end = NULL;
+    double v = strtod(s, &end);
+    return (end && end != s) ? v : (double)NAN;
+}
+
+static double parse_cached_bool(const char *s) {
+    if (!s) return (double)NAN;
+    if (strcmp(s, "yes") == 0) return 1.0;
+    if (strcmp(s, "no") == 0) return 0.0;
+    return (double)NAN;
+}
+
+/* Batch-sync observed properties into reusable Java buffers only when cache_seq changed.
+   Numeric/boolean properties are parsed in C; string properties are allocated only if dirty. */
+JNIEXPORT jlong JNICALL
+Java_io_github_kvelzer_mpvtv_player_MpvEngine_nativeSyncObserved(
+        JNIEnv *env, jobject instance, jlong handle, jlong last_seq,
+        jdoubleArray out_nums, jobjectArray out_strings) {
+    (void)instance;
+    MpvTvPlayer *state = player(handle);
+    if (!state || !out_nums || !out_strings)
+        return last_seq;
+    static const size_t str_indices[6] = {5, 6, 7, 8, 9, 10};
+    double nums[10];
+    char *dirty_strs[6] = {NULL, NULL, NULL, NULL, NULL, NULL};
+    uint8_t dirty_flags[6] = {0, 0, 0, 0, 0, 0};
+
+    pthread_mutex_lock(&state->cache_mutex);
+    uint64_t cur = state->cache_seq;
+    if (cur == (uint64_t)last_seq) {
+        pthread_mutex_unlock(&state->cache_mutex);
+        return last_seq;
+    }
+    /* Indices match observed_properties[]:
+       0:time-pos, 1:duration, 2:pause, 3:dwidth, 4:dheight,
+       5:sub-text, 6:secondary-sub-text, 7:aid, 8:vid, 9:sid, 10:secondary-sid,
+       11:paused-for-cache, 12:cache-buffering-state,
+       13:demuxer-cache-time, 14:demuxer-cache-duration, 15:cache-speed */
+    nums[0] = parse_cached_double(state->cached[0]);
+    nums[1] = parse_cached_double(state->cached[1]);
+    nums[2] = parse_cached_bool(state->cached[2]);
+    nums[3] = parse_cached_double(state->cached[3]);
+    nums[4] = parse_cached_double(state->cached[4]);
+    nums[5] = parse_cached_bool(state->cached[11]);
+    nums[6] = parse_cached_double(state->cached[12]);
+    nums[7] = parse_cached_double(state->cached[13]);
+    nums[8] = parse_cached_double(state->cached[14]);
+    nums[9] = parse_cached_double(state->cached[15]);
+    for (int k = 0; k < 6; k++) {
+        size_t idx = str_indices[k];
+        if (state->prop_seq[idx] > (uint64_t)last_seq) {
+            dirty_flags[k] = 1;
+            if (state->cached[idx]) dirty_strs[k] = strdup(state->cached[idx]);
+        }
+    }
+    pthread_mutex_unlock(&state->cache_mutex);
+
+    (*env)->SetDoubleArrayRegion(env, out_nums, 0, 10, nums);
+    for (int k = 0; k < 6; k++) {
+        if (!dirty_flags[k]) continue;
+        jstring val = dirty_strs[k] ? standard_string(env, dirty_strs[k]) : NULL;
+        (*env)->SetObjectArrayElement(env, out_strings, k, val);
+        if (val) (*env)->DeleteLocalRef(env, val);
+        free(dirty_strs[k]);
+    }
+    return (jlong)cur;
+}
+
+/* Read demuxer-cache-state directly via MPV_FORMAT_NODE (zero JSON serialization).
+   Layout: [0]=fwBytes, [1]=fileCacheBytes, [2]=pairCount, [3..]=start0,end0,... */
+JNIEXPORT jdoubleArray JNICALL
+Java_io_github_kvelzer_mpvtv_player_MpvEngine_nativeReadCacheState(JNIEnv *env, jobject instance, jlong handle) {
+    (void)instance;
+    MpvTvPlayer *state = player(handle);
+    if (!state || !state->initialized)
+        return NULL;
+    mpv_node node;
+    if (mpv_get_property(state->mpv, "demuxer-cache-state", MPV_FORMAT_NODE, &node) < 0)
+        return NULL;
+    int64_t fw = 0, file_bytes = 0;
+    double ranges[128]; /* up to 64 seekable-range pairs */
+    int pairs = 0;
+    if (node.format == MPV_FORMAT_NODE_MAP && node.u.list) {
+        for (int i = 0; i < node.u.list->num; i++) {
+            const char *k = node.u.list->keys[i];
+            const mpv_node *v = &node.u.list->values[i];
+            if (!k) continue;
+            if (strcmp(k, "fw-bytes") == 0 && v->format == MPV_FORMAT_INT64) {
+                if (v->u.int64 > 0) fw = v->u.int64;
+            } else if (strcmp(k, "file-cache-bytes") == 0 && v->format == MPV_FORMAT_INT64) {
+                if (v->u.int64 > 0) file_bytes = v->u.int64;
+            } else if (strcmp(k, "seekable-ranges") == 0 && v->format == MPV_FORMAT_NODE_ARRAY && v->u.list) {
+                for (int j = 0; j < v->u.list->num && pairs < 64; j++) {
+                    const mpv_node *item = &v->u.list->values[j];
+                    if (item->format != MPV_FORMAT_NODE_MAP || !item->u.list) continue;
+                    double s = 0.0, e = 0.0;
+                    int has_s = 0, has_e = 0;
+                    for (int m = 0; m < item->u.list->num; m++) {
+                        const char *rk = item->u.list->keys[m];
+                        const mpv_node *rv = &item->u.list->values[m];
+                        if (!rk) continue;
+                        double val;
+                        if (rv->format == MPV_FORMAT_DOUBLE) val = rv->u.double_;
+                        else if (rv->format == MPV_FORMAT_INT64) val = (double)rv->u.int64;
+                        else continue;
+                        if (strcmp(rk, "start") == 0) { s = val; has_s = 1; }
+                        else if (strcmp(rk, "end") == 0) { e = val; has_e = 1; }
+                    }
+                    if (has_s && has_e && !isnan(s) && !isnan(e) && e >= s) {
+                        ranges[pairs * 2] = s;
+                        ranges[pairs * 2 + 1] = e;
+                        pairs++;
+                    }
+                }
+            }
+        }
+    }
+    mpv_free_node_contents(&node);
+    jsize len = (jsize)(3 + pairs * 2);
+    jdoubleArray out = (*env)->NewDoubleArray(env, len);
+    if (!out)
+        return NULL;
+    double header[3] = {(double)fw, (double)file_bytes, (double)pairs};
+    (*env)->SetDoubleArrayRegion(env, out, 0, 3, header);
+    if (pairs > 0)
+        (*env)->SetDoubleArrayRegion(env, out, 3, pairs * 2, ranges);
+    return out;
 }
 
 JNIEXPORT jlong JNICALL
@@ -677,9 +832,7 @@ Java_io_github_kvelzer_mpvtv_player_MpvEngine_nativePoll(JNIEnv *env, jobject in
                 mpv_event_property *property = event->data;
                 const char *value = property->format == MPV_FORMAT_STRING && property->data
                     ? *(char **)property->data : NULL;
-                char *copy = value ? strdup(value) : NULL;
-                free(state->cached[index]);
-                state->cached[index] = copy;
+                update_cached_property(state, index, value);
             }
         } else if (event->event_id == MPV_EVENT_LOG_MESSAGE) {
             mpv_event_log_message *message = event->data;
@@ -747,6 +900,7 @@ Java_io_github_kvelzer_mpvtv_player_MpvEngine_nativeDestroy(JNIEnv *env, jobject
     mpv_terminate_destroy(state->mpv);
     mpvtv_region_free(state->region);
     for (size_t i = 0; i < OBSERVED_COUNT; i++) free(state->cached[i]);
+    pthread_mutex_destroy(&state->cache_mutex);
     free(state->configured_vo);
     if (state->surface)
         (*env)->DeleteGlobalRef(env, state->surface);

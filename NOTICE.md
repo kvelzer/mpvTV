@@ -33,6 +33,11 @@ On 2026-12-31, mpvTV modified libplacebo to release OpenGL transfer fences
 after completion. The source archive includes the patch generator in
 `scripts/native/gl_fences.py`.
 
+On 2027-01-02, mpvTV modified three libass AArch64 assembly files to fix
+`.align` power-of-two constant alignment (`align=16` to `align=4`, 16-byte
+alignment). The source archive includes the patch generator in
+`scripts/native/libass_asm_align.py`.
+
 ## Binary distribution and patents
 
 Every binary release is accompanied by its complete matching Corresponding

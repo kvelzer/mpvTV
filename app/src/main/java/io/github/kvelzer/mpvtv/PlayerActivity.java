@@ -52,7 +52,12 @@ public final class PlayerActivity extends Activity
   private boolean showRemainingTime;
   private String lastTimeText = "", lastEndTimeText = "", lastBufferText = "";
   private int lastSeekProgress = -1, lastSeekSecondary = -1;
-  private long lastCacheSpeedBps, lastCacheBufferedBytes, lastCacheStatsCheckMs, lastDiskCacheCheckMs;
+  private Boolean lastKeepScreenOn;
+  private Boolean lastPlayButtonPlaying;
+  private String lastVolumeContentDesc;
+  private long lastVolumeQueryMs;
+  private int cachedMaxStreamVolume;
+  private long lastCacheSpeedBps, lastCacheBufferedBytes;
   private LinearLayout recoveryPanel;
   private ProgressBar loadingIndicator;
   private Button retryButton, cancelButton;
@@ -1015,8 +1020,11 @@ public final class PlayerActivity extends Activity
       }
       boolean keepOn = store.preferences().getBoolean("keep_screen_on", true)
           && engine != null && !destroyed && !networkStopped && !localOpenFailed;
-      if (keepOn) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-      else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+      if (lastKeepScreenOn == null || lastKeepScreenOn.booleanValue() != keepOn) {
+        lastKeepScreenOn = keepOn;
+        if (keepOn) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+      }
       if (temporarySpeed && engine != null && !engine.isPlaying()) endTemporarySpeed();
       long nowMs = android.os.SystemClock.uptimeMillis();
       boolean inPip = Build.VERSION.SDK_INT >= 26 && Api26.isInPip(PlayerActivity.this);
@@ -1047,25 +1055,22 @@ public final class PlayerActivity extends Activity
       return;
     }
     if (networkEnded) { recoveryPanel.setVisibility(View.GONE); return; }
-    if (engine instanceof MpvEngine && engine.isReady()) {
-      long now = android.os.SystemClock.uptimeMillis();
-      if (now - lastDiskCacheCheckMs >= 2000) {
-        lastDiskCacheCheckMs = now;
-        lastCacheBufferedBytes = ((MpvEngine) engine).refreshCacheState();
-        lastCacheStatsCheckMs = now;
-      }
-    }
     NetworkPlayback.Phase phase = networkPlayback.update(android.os.SystemClock.elapsedRealtime(),
         engine.isReady(), engine.isBuffering(), engine.isPlaying(), engine.isReady() ? "" : engine.status());
     if (phase == NetworkPlayback.Phase.FAILED) { failNetworkPlayback(networkPlayback.failure()); return; }
     boolean visible = phase != NetworkPlayback.Phase.PLAYABLE;
+    if (engine instanceof MpvEngine && engine.isReady()) {
+      MpvEngine mpv = (MpvEngine) engine;
+      mpv.requestCacheStateRefreshAsync((controls || visible) ? 1000L : 2000L);
+      lastCacheBufferedBytes = mpv.cacheSnapshot().displayBytes();
+      lastCacheSpeedBps = mpv.cacheSpeedBytesPerSec();
+    }
     recoveryPanel.setVisibility(visible ? View.VISIBLE : View.GONE);
     if (visible) {
       status.setVisibility(View.VISIBLE); loadingIndicator.setVisibility(View.VISIBLE);
       if (phase == NetworkPlayback.Phase.OPENING) {
         status.setText("Opening…");
       } else {
-        sampleNetworkCacheStats();
         StringBuilder sb = new StringBuilder("Buffering ").append(engine.bufferPercentage()).append('%');
         if (lastCacheBufferedBytes > 0) sb.append(" · ").append(formatBytesMb(lastCacheBufferedBytes));
         if (lastCacheSpeedBps > 0) sb.append(" · ").append(formatByteRate(lastCacheSpeedBps));
@@ -1075,13 +1080,10 @@ public final class PlayerActivity extends Activity
   }
   private void sampleNetworkCacheStats() {
     if (!networkSource || !(engine instanceof MpvEngine)) return;
-    long now = android.os.SystemClock.uptimeMillis();
-    if (now - lastCacheStatsCheckMs >= 1000) {
-      lastCacheStatsCheckMs = now;
-      MpvEngine mpv = (MpvEngine) engine;
-      lastCacheSpeedBps = mpv.cacheSpeedBytesPerSec();
-      lastCacheBufferedBytes = mpv.cacheForwardBytes();
-    }
+    MpvEngine mpv = (MpvEngine) engine;
+    mpv.requestCacheStateRefreshAsync(1000L);
+    lastCacheSpeedBps = mpv.cacheSpeedBytesPerSec();
+    lastCacheBufferedBytes = mpv.cacheSnapshot().displayBytes();
   }
   private static String formatBytesMb(long bytes) {
     if (bytes >= 1024L * 1024L * 1024L)
@@ -1128,7 +1130,7 @@ public final class PlayerActivity extends Activity
       seek.setSecondaryProgress(sec);
     }
     updatePlayButton(engine.isPlaying());
-    updateVolumeButton();
+    updateVolumeButton(false);
     updateChapterOverlay(pos, duration);
     if (bufferInfo != null) {
       if (!networkSource) {
@@ -1260,7 +1262,9 @@ public final class PlayerActivity extends Activity
     networkStopped = true;
     localOpenFailed = true;
     deliverPlaybackResult("user");
-    stopPlaybackService(); PlaybackSession.stopAsync(); finish();
+    stopPlaybackService(); PlaybackSession.stopAsync();
+    if (uri != null && "127.0.0.1".equals(uri.getHost())) SmbStreamProxy.stopIfMatches(uri.toString());
+    finish();
   }
   private void applyState() {
     startPlaybackService();
@@ -1335,6 +1339,7 @@ public final class PlayerActivity extends Activity
           .setOnCancelListener(d -> {
             stopPlaybackService();
             PlaybackSession.stop();
+            if (uri != null && "127.0.0.1".equals(uri.getHost())) SmbStreamProxy.stopIfMatches(uri.toString());
             finish();
           })
           .create();
@@ -1773,6 +1778,8 @@ public final class PlayerActivity extends Activity
     }
   }
   private void updatePlayButton(boolean playing) {
+    if (lastPlayButtonPlaying != null && lastPlayButtonPlaying.booleanValue() == playing) return;
+    lastPlayButtonPlaying = playing;
     String action = playing ? "Pause" : "Play";
     play.setKind(action);
     play.setContentDescription(action);
@@ -1837,6 +1844,7 @@ public final class PlayerActivity extends Activity
     top.setVisibility(controls ? View.VISIBLE : View.GONE);
     bottom.setVisibility(controls ? View.VISIBLE : View.GONE);
     if (controls) {
+      updateVolumeButton(true);
       refreshVisibleControls();
       if ("Auto".equals(decoder) && engine != null && engine.isReady()) updateDecoderButton();
     }
@@ -2285,6 +2293,7 @@ public final class PlayerActivity extends Activity
                 showHud("Volume " + Math.round(pct) + "% (Boost)");
               }
             }
+            updateVolumeButton(true);
           }
         }
         break;
@@ -2944,15 +2953,28 @@ public final class PlayerActivity extends Activity
     if (Build.VERSION.SDK_INT >= 30) Api30.setStateDescription(bar, percentage + "%");
   }
   private void updateVolumeButton() {
+    updateVolumeButton(true);
+  }
+  private void updateVolumeButton(boolean force) {
     if (volumeButton == null || audio == null) return;
+    long now = android.os.SystemClock.uptimeMillis();
+    if (!force && lastVolumeQueryMs > 0L && (now - lastVolumeQueryMs) < 1000L) return;
+    lastVolumeQueryMs = now;
+    if (force || cachedMaxStreamVolume <= 0) {
+      cachedMaxStreamVolume = Math.max(1, audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC));
+    }
     int cur = audio.getStreamVolume(AudioManager.STREAM_MUSIC);
-    int max = Math.max(1, audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC));
+    int max = cachedMaxStreamVolume;
     boolean muted = cur <= 0;
     volumeButton.setKind(muted ? "VolumeMute" : "Volume");
     int pct = muted ? 0 : (cur >= max && softwareVolumeBoost > 1.01
         ? (int) Math.round(softwareVolumeBoost * 100)
         : (int) Math.round(cur * 100.0 / max));
-    volumeButton.setContentDescription("Volume, " + (muted ? "Muted" : pct + "%"));
+    String desc = "Volume, " + (muted ? "Muted" : pct + "%");
+    if (!desc.equals(lastVolumeContentDesc)) {
+      lastVolumeContentDesc = desc;
+      volumeButton.setContentDescription(desc);
+    }
   }
   private void volumeDialog() {
     if (audio == null) return;
@@ -3680,6 +3702,10 @@ public final class PlayerActivity extends Activity
     try {
       state.positionMs = position;
       startPositionApplied = false;
+      lastCacheSpeedBps = 0L;
+      lastCacheBufferedBytes = 0L;
+      lastBufferText = "";
+      lastPlayButtonPlaying = null;
       if (engine instanceof MpvEngine) ((MpvEngine) engine).setOption("start", "none");
       session.beginLoading();
       networkEnded = false;
@@ -3737,6 +3763,7 @@ public final class PlayerActivity extends Activity
       deliverPlaybackResult("playback_completion");
       stopPlaybackService();
       PlaybackSession.stopAsync();
+      if (uri != null && "127.0.0.1".equals(uri.getHost())) SmbStreamProxy.stopIfMatches(uri.toString());
       finish();
     }
   }
@@ -5018,7 +5045,9 @@ public final class PlayerActivity extends Activity
       if (event.getAction() == KeyEvent.ACTION_UP) wokeFromIdleDim = false;
       return true;
     }
-    if (code == KeyEvent.KEYCODE_VOLUME_UP || code == KeyEvent.KEYCODE_VOLUME_DOWN) {
+    if (code == KeyEvent.KEYCODE_VOLUME_UP || code == KeyEvent.KEYCODE_VOLUME_DOWN
+        || code == KeyEvent.KEYCODE_VOLUME_MUTE) {
+      lastVolumeQueryMs = 0L;
       systemVolumeUntil = android.os.SystemClock.uptimeMillis() + 3750;
       if (down && Ui.isTelevision(this) && store != null
           && store.preferences().getBoolean("volume_boost", false)
@@ -5028,12 +5057,14 @@ public final class PlayerActivity extends Activity
         if (code == KeyEvent.KEYCODE_VOLUME_UP && cur >= max) {
           softwareVolumeBoost = Math.min(2.0, Math.round((softwareVolumeBoost + 0.1) * 10.0) / 10.0);
           engine.setVolume(softwareVolumeBoost);
+          updateVolumeButton(true);
           showHud("Volume " + Math.round(softwareVolumeBoost * 100) + "% (Boost)");
           return true;
         }
         if (code == KeyEvent.KEYCODE_VOLUME_DOWN && softwareVolumeBoost > 1.0) {
           softwareVolumeBoost = Math.max(1.0, Math.round((softwareVolumeBoost - 0.1) * 10.0) / 10.0);
           engine.setVolume(softwareVolumeBoost);
+          updateVolumeButton(true);
           showHud("Volume " + Math.round(softwareVolumeBoost * 100) + "%");
           return true;
         }
@@ -5460,7 +5491,7 @@ public final class PlayerActivity extends Activity
     if (!backgrounding) {
       stopPlaybackService();
       PlaybackSession.stopAsync();
-      if (uri != null && "127.0.0.1".equals(uri.getHost())) SmbStreamProxy.stopActive();
+      if (uri != null && "127.0.0.1".equals(uri.getHost())) SmbStreamProxy.stopIfMatches(uri.toString());
     }
     finish();
   }
@@ -5511,6 +5542,12 @@ public final class PlayerActivity extends Activity
     networkPlayback.begin(android.os.SystemClock.elapsedRealtime());
     knownVideoWidth = knownVideoHeight = 0;
     lastDecoderLabel = "";
+    lastCacheSpeedBps = 0L;
+    lastCacheBufferedBytes = 0L;
+    lastBufferText = "";
+    lastPlayButtonPlaying = null;
+    lastKeepScreenOn = null;
+    lastVolumeQueryMs = 0L;
     dvFallbackApplied = false;
     subFallbackApplied = false;
     textTracks.clear();
@@ -5633,6 +5670,8 @@ public final class PlayerActivity extends Activity
   public void onResume() {
     super.onResume();
     openingSettings = false;
+    lastKeepScreenOn = null;
+    lastVolumeQueryMs = 0L;
     if (!reopening && !destroyed && (session == null || PlaybackSession.current() != session) && uri != null) {
       restoreSessionInPlace();
       return;
@@ -5741,10 +5780,19 @@ public final class PlayerActivity extends Activity
     handler.removeCallbacksAndMessages(null);
     workers.shutdownNow();
     if (ownsSession()) session.save();
-    if (ownsSession() && isFinishing() && !reopening && !backgrounding
-        && !store.preferences().getBoolean("background_play", false)) {
+    boolean keepForBg = backgrounding
+        || (store.preferences().getBoolean("background_play", false) && ownsSession());
+    if (ownsSession() && isFinishing() && !reopening && !keepForBg) {
       stopPlaybackService();
       PlaybackSession.stopAsync();
+    }
+    if (isFinishing() && !reopening && !backgrounding && !isChangingConfigurations()
+        && uri != null && "127.0.0.1".equals(uri.getHost())) {
+      PlaybackSession live = PlaybackSession.current();
+      boolean ownedByLiveBgSession = live != null && live.matchesUri(uri);
+      if (!ownedByLiveBgSession) {
+        SmbStreamProxy.stopIfMatches(uri.toString());
+      }
     }
     super.onDestroy();
   }

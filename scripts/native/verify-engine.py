@@ -10,6 +10,7 @@ import platform
 import re
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -21,7 +22,8 @@ SYSTEM_LIBRARIES = {'libOpenSLES.so', 'libEGL.so', 'libm.so', 'libdl.so', 'liban
                     'libmediandk.so', 'libz.so', 'liblog.so', 'libc.so'}
 JNI_METHODS = {'nativeCreate', 'nativeInitialize', 'nativeSet', 'nativeGet', 'nativeDestroy',
                'nativeSurface', 'nativeCommand', 'nativePoll', 'nativeGetCached', 'nativeSetRegion',
-               'nativeSubtitleSurface', 'nativeSubtitleVideoRect', 'nativeGetCacheForwardBytes'}
+               'nativeSubtitleSurface', 'nativeSubtitleVideoRect', 'nativeGetCacheForwardBytes',
+               'nativeSyncObserved', 'nativeReadCacheState'}
 FILE_JNI_METHODS = {'nativeApiVersion', 'nativeRenameDirectory', 'nativeUnlinkFile'}
 
 
@@ -89,6 +91,22 @@ def verify(abi, library_path=None, link_map_path=None, output_dir=None):
     assert gl_files == [(gl_source / gl_fences.FILE).resolve()], 'Unexpected OpenGL callbacks source'
     gl_patch['compile_commands_sha256'] = digest(gl_commands)
     gl_patch['compiled_source_directory'] = str(gl_source.resolve())
+
+    import libass_asm_align
+    ass_source = ROOT / 'work/engine/derived' / libass_asm_align.DIRECTORY
+    ass_patch = libass_asm_align.verify(ROOT / '.tools/engine-src/libass', ass_source)
+    ass_commands = ROOT / 'work/engine/build' / abi / libass_asm_align.DIRECTORY / 'compile_commands.json'
+    ass_rows = json.loads(ass_commands.read_text())
+    ass_c_compiled = [(Path(row['directory']) / row['file']).resolve()
+                      for row in ass_rows if row['file'].endswith('ass_render.c')]
+    assert ass_c_compiled == [(ass_source / 'libass/ass_render.c').resolve()], 'Unexpected libass compiled source'
+    if abi == 'arm64-v8a':
+        for rel in libass_asm_align.UPSTREAM:
+            matched = [(Path(row['directory']) / row['file']).resolve()
+                       for row in ass_rows if row['file'].endswith(rel)]
+            assert matched == [(ass_source / rel).resolve()], f'Unexpected libass AArch64 ASM source: {rel}'
+    ass_patch['compile_commands_sha256'] = digest(ass_commands)
+    ass_patch['compiled_source_directory'] = str(ass_source.resolve())
     captures = {}
     import importlib.util
     patch_spec = importlib.util.spec_from_file_location('http_origin', ROOT / 'scripts/native/http-origin.py')
@@ -203,6 +221,81 @@ def verify(abi, library_path=None, link_map_path=None, output_dir=None):
     assert ' LOCAL ' in vm_setter[0] and ' LOCAL ' in vm_getter[0]
     link_map = Path(link_map_path).resolve() if link_map_path else ROOT / 'work/engine/logs' / abi / 'adapter-link.map'
     map_text = link_map.read_text()
+    arm_attributes = None
+    if abi == 'armeabi-v7a':
+        # Verify Android softfp + VFPv3 + NEONv1 baseline uniformly across the
+        # entire engine (prevents host-compiler soft-float drift between ARM64
+        # and x86_64 build hosts while preserving softfp calling convention).
+        arm_attributes = subprocess.check_output(['readelf', '-A', str(library)], text=True)
+        (out / 'arm-attributes.txt').write_text(arm_attributes)
+        assert 'Tag_FP_arch: VFPv3' in arm_attributes, 'ARMv7 library missing VFPv3 attribute'
+        assert 'Tag_Advanced_SIMD_arch: NEONv1' in arm_attributes, 'ARMv7 library missing NEONv1 attribute'
+        assert 'Tag_ABI_VFP_args:' not in arm_attributes, 'ARMv7 library must keep Android softfp calling convention'
+        forbidden_softfp = {'__mulsf3', '__muldf3', '__addsf3', '__adddf3', '__subsf3', '__subdf3',
+                            '__divsf3', '__divdf3', '__aeabi_fmul', '__aeabi_dmul', '__aeabi_fadd', '__aeabi_dadd'}
+        defined_syms = {line.split()[-1] for line in symbols.splitlines() if len(line.split()) >= 8 and line.split()[6] != 'UND'}
+        leaked_softfp = sorted(forbidden_softfp & defined_syms)
+        assert not leaked_softfp, f'Software FP arithmetic helpers linked into ARMv7 engine: {leaked_softfp}'
+        hw_fp_pat = r'\bv(?:add|sub|mul|div|mla|mls|fma|fms|cvt)\.(?:f32|f64)\b'
+        for archive, member in [
+            ('libavcodec.a', 'aacdec_float.o'),
+            ('libavutil.a', 'tx_float.o'),
+            ('libswresample.a', 'resample_dsp.o'),
+            ('libass.a', 'ass_render.c.o'),
+            ('libmpv.a', 'audio_filter_af_scaletempo2_internals.c.o'),
+        ]:
+            path = prefix / 'lib' / archive
+            assert f'{path}({member})' in map_text, f'Missing linker input: {archive}({member})'
+            obj = subprocess.check_output(['ar', 'p', path, member], timeout=30)
+            code = subprocess.check_output([objdump, '-dr', '--mattr=+neon,+vfp3', '-'], input=obj,
+                                           timeout=30, env=offline).decode()
+            assert re.search(hw_fp_pat, code), f'Expected hardware FP instruction in {archive}({member})'
+            assert '__aeabi_fmul' not in code and '__aeabi_dmul' not in code, (
+                f'Unexpected software FP call in {archive}({member})')
+        assert f'{prefix / "lib/libdav1d.a"}(arm_32_msac.S.o)' in map_text, (
+            'dav1d ARMv7 NEON entropy decoder (arm_32_msac.S.o) is not linked')
+
+    # Verify section-level dead-code elimination with real compiler, object, and linker evidence.
+    ff_mak = (ROOT / 'work/engine/build' / abi / 'ffmpeg/ffbuild/config.mak').read_text()
+    adapter_log = (ROOT / 'work/engine/logs' / abi / 'adapter.log').read_text()
+    assert '-ffunction-sections' in ff_mak and '-fdata-sections' in ff_mak, 'FFmpeg missing function/data section flags'
+    for db_path in (command_file, gl_commands, ass_commands):
+        db_text = db_path.read_text()
+        assert '-ffunction-sections' in db_text and '-fdata-sections' in db_text, (
+            f'Missing function/data section flags in {db_path}')
+    assert '-Wl,--gc-sections' in adapter_log, 'Final adapter link missing -Wl,--gc-sections'
+    sample_mpv_obj = subprocess.check_output(['ar', 'p', prefix / 'lib/libmpv.a', 'player_audio.c.o'], timeout=30)
+    with tempfile.NamedTemporaryFile(suffix='.o') as tmp_obj:
+        tmp_obj.write(sample_mpv_obj)
+        tmp_obj.flush()
+        sample_mpv_sec = subprocess.check_output(['readelf', '-SW', tmp_obj.name], text=True, timeout=30)
+    text_subsections = len(re.findall(r'\s\.text\.\S+', sample_mpv_sec))
+    assert text_subsections >= 5, f'Expected per-function .text.* sections in libmpv.a(player_audio.c.o), got {text_subsections}'
+
+    # Verify toolchain wrapper/cross files and fingerprint against build-engine's shared spec.
+    be_spec = importlib.util.spec_from_file_location('build_engine', ROOT / 'scripts/native/build-engine.py')
+    build_engine = importlib.util.module_from_spec(be_spec)
+    be_spec.loader.exec_module(build_engine)
+    verified_fingerprint = build_engine.verify_toolchain_files(abi)
+
+    # Verify libass AArch64 NEON assembly & 16-byte .rodata alignment on arm64-v8a.
+    libass_cfg_text = (ROOT / 'work/engine/build' / abi / libass_asm_align.DIRECTORY / 'config.h').read_text()
+    libass_asm_enabled = bool(re.search(r'^#define\s+CONFIG_ASM\s+1\b', libass_cfg_text, re.M))
+    libass_max_rodata_align = None
+    if abi == 'arm64-v8a':
+        assert libass_asm_enabled, 'libass AArch64 assembly (CONFIG_ASM) is disabled on arm64-v8a'
+        ass_sec_out = subprocess.check_output(['readelf', '-SW', str(prefix / 'lib/libass.a')], text=True, timeout=30)
+        rodata_aligns = [
+            int(m.group(1))
+            for m in re.finditer(r'^\s*\[\s*\d+\]\s+\.rodata\S*\s+PROGBITS\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+(\d+)$',
+                                 ass_sec_out, re.M)
+        ]
+        assert rodata_aligns, 'No .rodata sections found in libass.a'
+        libass_max_rodata_align = max(rodata_aligns)
+        assert libass_max_rodata_align <= 16, (
+            f'Oversized .rodata alignment in libass.a ({libass_max_rodata_align} > 16); check align=4 patch')
+        for sym in ('ass_add_bitmaps_neon', 'ass_be_blur_neon', 'ass_blur4_horz16_neon', 'ass_fill_generic_tile16_neon'):
+            assert re.search(rf'\s{sym}$', symbols, flags=re.M), f'Missing linked libass AArch64 NEON symbol: {sym}'
     archives = sorted(set(re.findall(r'(/[^\s()]+\.a)\(', map_text)))
     archive_rows = []
     for name in archives:
@@ -219,6 +312,17 @@ def verify(abi, library_path=None, link_map_path=None, output_dir=None):
 
     config = ROOT / 'work/engine/build' / abi / 'ffmpeg/config_components.h'
     flags = dict(re.findall(r'^#define (CONFIG_[A-Z0-9_]+) ([01])$', config.read_text(), re.M))
+    ffmpeg_cfg = dict(re.findall(r'^#define (HAVE_[A-Z0-9_]+) ([01])$',
+                                 (ROOT / 'work/engine/build' / abi / 'ffmpeg/config.h').read_text(), re.M))
+    mpv_cfg = dict(re.findall(r'^#define (HAVE_[A-Z0-9_]+) ([01])$',
+                              (ROOT / 'work/engine/build' / abi / embed.DIRECTORY / 'config.h').read_text(), re.M))
+    ft_commands = json.loads((ROOT / 'work/engine/build' / abi / 'freetype/compile_commands.json').read_text())
+    ft_uses_mmap = any(row['file'].endswith('builds/unix/ftsystem.c') for row in ft_commands)
+    assert mpv_cfg.get('HAVE_VECTOR') == '1', 'mpv vector instructions (HAVE_VECTOR) are disabled'
+    assert ft_uses_mmap, 'FreeType POSIX mmap ftsystem.c is not compiled'
+    if abi == 'armeabi-v7a':
+        assert ffmpeg_cfg.get('HAVE_NEON_INLINE') == '1', 'FFmpeg ARMv7 inline NEON is disabled'
+        assert ffmpeg_cfg.get('HAVE_INTRINSICS_NEON') == '1', 'FFmpeg ARMv7 NEON intrinsics are disabled'
     dav1d_config = ROOT / 'work/engine/build' / abi / 'dav1d/config.h'
     dav1d_flags = dict(re.findall(r'^#define ([A-Z0-9_]+) ([01])$', dav1d_config.read_text(), re.M))
     assert flags['CONFIG_LIBDAV1D_DECODER'] == '1', 'Software AV1 decoder is absent'
@@ -246,6 +350,7 @@ def verify(abi, library_path=None, link_map_path=None, output_dir=None):
               'sources': sources, 'link_archives': archive_rows, 'http_origin_patch': http_patch, 'stream_tags_patch': tag_patch,
               'subtitle_cues_patch': cue_patch, 'rtp_input_patch': rtp_patch, 'spdif_passthrough_patch': spdif_patch,
               'embed_sub_overlay_patch': embed_patch, 'gl_fences_patch': gl_patch,
+              'libass_asm_align_patch': ass_patch,
               'bounded_regions': {'jni_method': 'nativeSetRegion', 'private_helpers': region_symbols, 'api21_pread64_import': True},
               'compiled_capability_flags': {key: flags.get('CONFIG_' + key) for key in capability_keys},
               'link_map_sha256': digest(link_map), 'adapter_source_sha256': digest(ROOT / 'app/src/main/cpp/mpvtv_mpv.c'),
@@ -255,6 +360,21 @@ def verify(abi, library_path=None, link_map_path=None, output_dir=None):
                   'wrapper_is_local': True, 'original_libc_binding': True,
                   'timer_disassembly_sha256': digest(out / 'clock-disassembly.txt')},
               'dav1d_configuration': {key: dav1d_flags.get(key) for key in ['HAVE_ASM', 'ARCH_ARM', 'ARCH_AARCH64', 'HAVE_GETAUXVAL']},
+              'compiler_optimizations': {
+                  'toolchain_fingerprint': verified_fingerprint,
+                  'mpv_have_vector': mpv_cfg.get('HAVE_VECTOR') == '1',
+                  'freetype_mmap': ft_uses_mmap,
+                  'gc_sections_verified': {
+                      'adapter_gc_sections_flag': True,
+                      'sample_mpv_text_subsections': text_subsections,
+                  },
+                  'libass_asm_enabled': libass_asm_enabled,
+                  **({'libass_max_rodata_align': libass_max_rodata_align} if libass_max_rodata_align is not None else {}),
+                  **({'armv7_softfp_neon': True,
+                      'ffmpeg_have_neon_inline': ffmpeg_cfg.get('HAVE_NEON_INLINE') == '1',
+                      'ffmpeg_have_intrinsics_neon': ffmpeg_cfg.get('HAVE_INTRINSICS_NEON') == '1',
+                      'dav1d_armv7_msac_neon_linked': True} if abi == 'armeabi-v7a' else {}),
+              },
               'source_built_crt_objects': crt_rows}
     (out / 'source-build-verification.json').write_text(json.dumps(result, indent=2) + '\n')
     print(json.dumps({'abi': abi, 'bytes': result['bytes'], 'sha256': result['sha256'], 'needed': needed,

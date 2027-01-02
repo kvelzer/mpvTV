@@ -3,6 +3,8 @@
 # Copyright (C) 2026 kvelzer and contributors
 """Build the pinned libmpv/FFmpeg native engine stack for Android API 21+ (ARMv7 & ARM64)."""
 import argparse
+import hashlib
+import json
 import os
 import platform
 import re
@@ -91,69 +93,92 @@ def call(command, cwd, environment, log):
         subprocess.run(command, cwd=cwd, env=environment, stdout=f, stderr=subprocess.STDOUT, check=True)
 
 
-def build(abi, component, adapter_output=None):
+def compute_toolchain_fingerprint(cc_text, cxx_text, cross_ini_text, cross_cmake_text,
+                                  base_cflags, arch_flags, section_flags, cc_version):
+    payload = json.dumps({
+        'cc': cc_text,
+        'cxx': cxx_text,
+        'cross_ini': cross_ini_text,
+        'cross_cmake': cross_cmake_text,
+        'base_cflags': base_cflags,
+        'arch_flags': arch_flags,
+        'section_flags': section_flags,
+        'cc_version': cc_version,
+    }, sort_keys=True).encode()
+    return hashlib.sha256(payload).hexdigest()
+
+
+def reconcile_toolchain_state(abi, component, fingerprint, builds, prefix, tools, logs):
+    """Prevent stale incremental objects from being silently reused after toolchain changes."""
+    fp_path = tools / 'toolchain.fingerprint'
+    has_prior_outputs = (
+        (builds.is_dir() and any(builds.iterdir()))
+        or (prefix.is_dir() and any((prefix / 'lib').glob('*.a')) if (prefix / 'lib').is_dir() else False)
+    )
+    previous = fp_path.read_text().strip() if fp_path.is_file() else None
+    if previous == fingerprint:
+        return 'unchanged'
+    if not has_prior_outputs:
+        fp_path.write_text(fingerprint + '\n')
+        return 'initialized'
+    if component != 'all':
+        raise RuntimeError(
+            f'[{abi}] Toolchain wrapper or flags changed since existing build outputs were produced; '
+            f'refusing partial rebuild (--component {component}). Run a clean full rebuild (--component all).'
+        )
+    for stale in (builds, prefix, logs):
+        if stale.exists():
+            shutil.rmtree(stale)
+        stale.mkdir(parents=True, exist_ok=True)
+    fp_path.write_text(fingerprint + '\n')
+    return 'cleaned'
+
+
+def build_toolchain_spec(abi, prefix=None, tools=None, prepare_bridge=False,
+                         tc=None, pkg_config=None, cc_version=None):
+    """Build deterministic wrapper texts, flags, and toolchain fingerprint for an ABI."""
     target, cpu = {'armeabi-v7a': ('armv7a-linux-androideabi21', 'armv7'),
                    'arm64-v8a': ('aarch64-linux-android21', 'aarch64')}[abi]
     host = 'arm-linux-androideabi' if cpu == 'armv7' else 'aarch64-linux-android'
-    tc = resolve_toolchain()
-    meson_bin = resolve_meson()
-    pkg_config = find_tool('/usr/bin/pkg-config', 'pkg-config')
-    jobs = str(max(1, min(os.cpu_count() or 2, 8)))
-
-    prefix = WORK / 'prefix' / abi
-    builds = WORK / 'build' / abi
-    tools = WORK / 'tools' / abi
-    logs = WORK / 'logs' / abi
-    for directory in (prefix, builds, tools, logs):
-        directory.mkdir(parents=True, exist_ok=True)
-
+    tc = tc if tc is not None else resolve_toolchain()
+    pkg_config = pkg_config if pkg_config is not None else find_tool('/usr/bin/pkg-config', 'pkg-config')
+    prefix = Path(prefix) if prefix is not None else WORK / 'prefix' / abi
+    tools = Path(tools) if tools is not None else WORK / 'tools' / abi
     remap = f'-ffile-prefix-map={ROOT}={RECORDED_ROOT}'
     resource_args = []
     if tc['use_host_resource_bridge']:
-        RESOURCE.mkdir(exist_ok=True)
-        host_resource = Path(subprocess.check_output([tc['cc_bin'], '-print-resource-dir'], text=True).strip())
-        if not (RESOURCE / 'include').exists():
-            (RESOURCE / 'include').symlink_to(host_resource / 'include', target_is_directory=True)
-        runtime_dir = RESOURCE / 'lib/linux'
-        runtime_dir.mkdir(parents=True, exist_ok=True)
-        for runtime in (NDK / 'lib/clang/18/lib/linux').glob('libclang_rt.builtins-*-android.a'):
-            if not (runtime_dir / runtime.name).exists():
-                (runtime_dir / runtime.name).symlink_to(runtime)
+        if prepare_bridge:
+            RESOURCE.mkdir(exist_ok=True)
+            host_resource = Path(subprocess.check_output([tc['cc_bin'], '-print-resource-dir'], text=True).strip())
+            if not (RESOURCE / 'include').exists():
+                (RESOURCE / 'include').symlink_to(host_resource / 'include', target_is_directory=True)
+            runtime_dir = RESOURCE / 'lib/linux'
+            runtime_dir.mkdir(parents=True, exist_ok=True)
+            for runtime in (NDK / 'lib/clang/18/lib/linux').glob('libclang_rt.builtins-*-android.a'):
+                if not (runtime_dir / runtime.name).exists():
+                    (runtime_dir / runtime.name).symlink_to(runtime)
         resource_args = ['-resource-dir', str(RESOURCE)]
 
-    common = [f'--target={target}', f'--sysroot={NDK / "sysroot"}', remap,
+    arch_flags = ['-mfloat-abi=softfp', '-mfpu=neon'] if cpu == 'armv7' else []
+    section_flags = ['-ffunction-sections', '-fdata-sections']
+    common = [f'--target={target}', f'--sysroot={NDK / "sysroot"}', *arch_flags, remap,
               *resource_args,
               '--start-no-unused-arguments', '-fuse-ld=lld', '--rtlib=compiler-rt', '--unwindlib=none',
               '--end-no-unused-arguments']
     c = [tc['cc_bin'], *common]
     cpp = [tc['cxx_bin'], *common, '-isystem', str(NDK / 'sysroot/usr/include/c++/v1'), '-nostdlib++']
-    for name, command in [('cc', c), ('cxx', cpp)]:
-        path = tools / name
-        path.write_text('#!/usr/bin/env bash\nexec ' + shlex.join(command) + ' "$@"\n')
-        path.chmod(0o755)
-    env = os.environ.copy()
-    # Keep shader generator bytecode out of the verified native source tree.
-    env.update(PYTHONDONTWRITEBYTECODE='1', CC=str(tools / 'cc'), CXX=str(tools / 'cxx'),
-               AR=tc['ar'], RANLIB=tc['ranlib'], NM=tc['nm'], STRIP=tc['strip'],
-               CFLAGS='-O2 -fPIC', CXXFLAGS='-O2 -fPIC',
-               LDFLAGS='-Wl,-z,max-page-size=16384',
-               PKG_CONFIG_LIBDIR=f'{prefix}/lib/pkgconfig:{prefix}/share/pkgconfig', PKG_CONFIG_PATH='')
-    pkgdir = prefix / 'lib/pkgconfig'
-    pkgdir.mkdir(parents=True, exist_ok=True)
-    (pkgdir / 'zlib.pc').write_text('Name: Android platform zlib\n'
-        'Description: Android OS libz from NDK API21 headers/system stubs; not bundled\n'
-        'Version: 1.2.8\nLibs: -lz\nCflags:\n')
-    neon_flags = ['-mfpu=neon'] if cpu == 'armv7' else []
-    cross = tools / 'cross.ini'
-    cross.write_text(f'''[binaries]
+    cc_text = '#!/usr/bin/env bash\nexec ' + shlex.join(c) + ' "$@"\n'
+    cxx_text = '#!/usr/bin/env bash\nexec ' + shlex.join(cpp) + ' "$@"\n'
+    base_cflags = ' '.join(['-O2', '-fPIC', *section_flags])
+    cross_ini_text = f'''[binaries]
 c = {repr(c)}
 cpp = {repr(cpp)}
 ar = {repr(tc['ar'])}
 strip = {repr(tc['strip'])}
 pkg-config = {repr(pkg_config)}
 [built-in options]
-c_args = {repr(['-O2', '-fPIC', *neon_flags])}
-cpp_args = {repr(['-O2', '-fPIC', *neon_flags])}
+c_args = {repr(['-O2', '-fPIC', *section_flags])}
+cpp_args = {repr(['-O2', '-fPIC', *section_flags])}
 c_link_args = ['-Wl,-z,max-page-size=16384']
 cpp_link_args = ['-Wl,-z,max-page-size=16384']
 [host_machine]
@@ -163,22 +188,102 @@ cpu = '{cpu}'
 endian = 'little'
 [properties]
 needs_exe_wrapper = true
-''')
-    cmake_cross = tools / 'cross.cmake'
-    cmake_cross.write_text(f'''set(CMAKE_SYSTEM_NAME Linux)
+'''
+    cross_cmake_text = f'''set(CMAKE_SYSTEM_NAME Linux)
 set(CMAKE_SYSTEM_PROCESSOR {cpu})
 set(CMAKE_C_COMPILER "{tools / 'cc'}")
 set(CMAKE_CXX_COMPILER "{tools / 'cxx'}")
 set(CMAKE_AR "{tc['ar']}")
 set(CMAKE_RANLIB "{tc['ranlib']}")
-set(CMAKE_C_FLAGS "-O2 -fPIC")
+set(CMAKE_C_FLAGS "{base_cflags}")
 set(CMAKE_EXE_LINKER_FLAGS "-Wl,-z,max-page-size=16384")
 set(CMAKE_SHARED_LINKER_FLAGS "-Wl,-z,max-page-size=16384")
 set(CMAKE_FIND_ROOT_PATH "{prefix}" "{NDK / 'sysroot'}")
 set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
 set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
 set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
-''')
+'''
+    if cc_version is None:
+        cc_version = subprocess.check_output([tc['cc_bin'], '--version'], text=True).splitlines()[0].strip()
+    fingerprint = compute_toolchain_fingerprint(
+        cc_text, cxx_text, cross_ini_text, cross_cmake_text,
+        base_cflags, arch_flags, section_flags, cc_version,
+    )
+    return {
+        'target': target, 'cpu': cpu, 'host': host, 'tc': tc, 'remap': remap,
+        'arch_flags': arch_flags, 'section_flags': section_flags, 'base_cflags': base_cflags,
+        'c': c, 'cpp': cpp, 'cc_version': cc_version, 'fingerprint': fingerprint,
+        'files': {'cc': cc_text, 'cxx': cxx_text, 'cross.ini': cross_ini_text, 'cross.cmake': cross_cmake_text},
+    }
+
+
+def verify_toolchain_files(abi, prefix=None, tools=None, tc=None, pkg_config=None, cc_version=None):
+    """Verify on-disk wrapper/cross files and toolchain.fingerprint match current build-engine spec."""
+    tools = Path(tools) if tools is not None else WORK / 'tools' / abi
+    spec = build_toolchain_spec(abi, prefix=prefix, tools=tools, prepare_bridge=False,
+                                tc=tc, pkg_config=pkg_config, cc_version=cc_version)
+    actual_texts = {}
+    for name, expected_text in spec['files'].items():
+        path = tools / name
+        if not path.is_file():
+            raise ValueError(f'[{abi}] Missing toolchain wrapper file: {path}')
+        actual = path.read_text()
+        if actual != expected_text:
+            raise ValueError(f'[{abi}] Toolchain wrapper file differs from build-engine spec: {name}')
+        actual_texts[name] = actual
+    fp_path = tools / 'toolchain.fingerprint'
+    if not fp_path.is_file():
+        raise ValueError(f'[{abi}] Missing toolchain fingerprint: {fp_path}')
+    recorded = fp_path.read_text().strip()
+    recomputed = compute_toolchain_fingerprint(
+        actual_texts['cc'], actual_texts['cxx'], actual_texts['cross.ini'], actual_texts['cross.cmake'],
+        spec['base_cflags'], spec['arch_flags'], spec['section_flags'], spec['cc_version'],
+    )
+    if recorded != recomputed or recorded != spec['fingerprint']:
+        raise ValueError(f'[{abi}] Toolchain fingerprint mismatch: recorded={recorded} expected={recomputed}')
+    return recorded
+
+
+def build(abi, component, adapter_output=None):
+    meson_bin = resolve_meson()
+    jobs = str(max(1, min(os.cpu_count() or 2, 8)))
+
+    prefix = WORK / 'prefix' / abi
+    builds = WORK / 'build' / abi
+    tools = WORK / 'tools' / abi
+    logs = WORK / 'logs' / abi
+    for directory in (prefix, builds, tools, logs):
+        directory.mkdir(parents=True, exist_ok=True)
+
+    spec = build_toolchain_spec(abi, prefix=prefix, tools=tools, prepare_bridge=True)
+    target, cpu, host, tc, remap = spec['target'], spec['cpu'], spec['host'], spec['tc'], spec['remap']
+    arch_flags, section_flags, base_cflags = spec['arch_flags'], spec['section_flags'], spec['base_cflags']
+    c, cpp, fingerprint = spec['c'], spec['cpp'], spec['fingerprint']
+    cc_text, cxx_text = spec['files']['cc'], spec['files']['cxx']
+    cross_ini_text, cross_cmake_text = spec['files']['cross.ini'], spec['files']['cross.cmake']
+    state = reconcile_toolchain_state(abi, component, fingerprint, builds, prefix, tools, logs)
+    if state == 'cleaned':
+        print(f'[{abi}] toolchain fingerprint changed; cleaned stale build/prefix/logs before full rebuild', flush=True)
+    for name, text in [('cc', cc_text), ('cxx', cxx_text)]:
+        path = tools / name
+        path.write_text(text)
+        path.chmod(0o755)
+    env = os.environ.copy()
+    # Keep shader generator bytecode out of the verified native source tree.
+    env.update(PYTHONDONTWRITEBYTECODE='1', CC=str(tools / 'cc'), CXX=str(tools / 'cxx'),
+               AR=tc['ar'], RANLIB=tc['ranlib'], NM=tc['nm'], STRIP=tc['strip'],
+               CFLAGS=base_cflags, CXXFLAGS=base_cflags,
+               LDFLAGS='-Wl,-z,max-page-size=16384',
+               PKG_CONFIG_LIBDIR=f'{prefix}/lib/pkgconfig:{prefix}/share/pkgconfig', PKG_CONFIG_PATH='')
+    pkgdir = prefix / 'lib/pkgconfig'
+    pkgdir.mkdir(parents=True, exist_ok=True)
+    (pkgdir / 'zlib.pc').write_text('Name: Android platform zlib\n'
+        'Description: Android OS libz from NDK API21 headers/system stubs; not bundled\n'
+        'Version: 1.2.8\nLibs: -lz\nCflags:\n')
+    cross = tools / 'cross.ini'
+    cross.write_text(cross_ini_text)
+    cmake_cross = tools / 'cross.cmake'
+    cmake_cross.write_text(cross_cmake_text)
     components = ['compiler-rt', 'bionic-crt', 'mbedtls', 'freetype', 'fribidi', 'harfbuzz', 'libunibreak', 'libass', 'libplacebo', 'libcxx-charconv', 'dav1d', 'ffmpeg', 'mpv', 'adapter']
     selected = components if component == 'all' else component.split(',')
     if any(name not in components for name in selected):
@@ -187,6 +292,12 @@ set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
         log = logs / (name + '.log')
         source = ROOT / '.tools/mpv-spike' if name == 'mpv' else SOURCE / name
         build_dir = builds / name
+        if name == 'libass':
+            import libass_asm_align
+            derived = WORK / 'derived' / libass_asm_align.DIRECTORY
+            libass_asm_align.prepare(source, derived)
+            source = derived
+            build_dir = builds / libass_asm_align.DIRECTORY
         if name == 'libplacebo':
             import gl_fences
             derived = WORK / 'derived' / gl_fences.DIRECTORY
@@ -217,14 +328,15 @@ set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
             build_dir = builds / sub_overlay.DIRECTORY
         print(f'[{abi}] {name}: {log}', flush=True)
         if name == 'compiler-rt':
+            rt_arch = (' ' + ' '.join(arch_flags)) if arch_flags else ''
             call(['cmake', '-S', source / 'lib/builtins', '-B', build_dir, '-G', 'Ninja',
                   f'-DCMAKE_C_COMPILER={tc["cc_bin"]}', f'-DCMAKE_ASM_COMPILER={tc["cc_bin"]}',
                   f'-DCMAKE_C_COMPILER_TARGET={target}', f'-DCMAKE_ASM_COMPILER_TARGET={target}',
                   f'-DCMAKE_SYSROOT={NDK / "sysroot"}', '-DCMAKE_SYSTEM_NAME=Linux',
                   f'-DCMAKE_SYSTEM_PROCESSOR={"arm" if cpu == "armv7" else "aarch64"}',
                   f'-DCMAKE_AR={tc["ar"]}', f'-DCMAKE_RANLIB={tc["ranlib"]}',
-                  f'-DCMAKE_C_FLAGS=-O2 -fPIC {shlex.quote(remap)}',
-                  f'-DCMAKE_ASM_FLAGS=-fPIC {shlex.quote(remap)}',
+                  f'-DCMAKE_C_FLAGS=-O2 -fPIC{rt_arch} {shlex.quote(remap)}',
+                  f'-DCMAKE_ASM_FLAGS=-fPIC{rt_arch} {shlex.quote(remap)}',
                   '-DLLVM_RUNTIMES_BUILD=ON', '-DANDROID=TRUE', '-DCOMPILER_RT_DEFAULT_TARGET_ONLY=ON',
                   '-DCOMPILER_RT_OS_DIR=linux', '-DCOMPILER_RT_INCLUDE_TESTS=OFF',
                   '-DCOMPILER_RT_BUILTINS_ENABLE_PIC=ON'], ROOT, env, log)
@@ -270,7 +382,7 @@ set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
                   '--enable-pic', '--disable-autodetect', '--enable-version3', '--enable-mbedtls', '--enable-jni', '--enable-mediacodec',
                   '--enable-zlib', '--enable-libdav1d', '--disable-programs', '--disable-doc', '--disable-avdevice', '--disable-postproc',
                   '--disable-encoders', '--enable-encoder=png,mjpeg', '--disable-muxers', '--enable-muxer=image2,spdif',
-                  '--disable-debug', '--extra-cflags=-O2 -fPIC',
+                  '--disable-debug', f'--extra-cflags={base_cflags}',
                   '--extra-ldflags=-Wl,-z,max-page-size=16384', '--extra-libs=-lm'], build_dir, env, log)
             normalize_build_metadata(build_dir / 'config.h', 'FFMPEG_CONFIGURATION')
             call(['make', f'-j{jobs}'], build_dir, env, log)
@@ -291,7 +403,7 @@ set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
             objects = []
             for path in ['charconv.cpp', 'ryu/d2fixed.cpp', 'ryu/d2s.cpp', 'ryu/f2s.cpp']:
                 object_file = build_dir / (path.replace('/', '_') + '.o')
-                call([*cpp, '-std=c++20', '-O2', '-fPIC', '-fno-exceptions', '-fno-rtti',
+                call([*cpp, '-std=c++20', '-O2', '-fPIC', *section_flags, '-fno-exceptions', '-fno-rtti',
                       '-D_LIBCPP_BUILDING_LIBRARY', '-include', ROOT / 'scripts/native/charconv-compat.h',
                       '-I' + str(source), '-c', source / path,
                       '-o', object_file], ROOT, env, log)
@@ -311,7 +423,8 @@ set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
             for required in [runtime_archive, crt_dir / 'crtbegin_so.o', crt_dir / 'crtend_so.o']:
                 if not required.exists():
                     raise RuntimeError(f'Build compiler-rt,bionic-crt before adapter: {required}')
-            call([*c, '-O2', '-fPIC', *neon_flags, '-shared', '-nostartfiles', '-nodefaultlibs', '-Wl,-z,max-page-size=16384',
+            call([*c, '-O2', '-fPIC', *section_flags, '-shared', '-nostartfiles', '-nodefaultlibs',
+                  '-Wl,-z,max-page-size=16384', '-Wl,--gc-sections',
                   '-Wl,--wrap=clock_gettime',
                   '-Wl,--no-undefined', '-Wl,--exclude-libs,ALL', '-I' + str(prefix / 'include'),
                   '-Wl,-Map,' + str(link_map),
@@ -325,13 +438,15 @@ set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
             options = {
                 'dav1d': ['-Denable_asm=true', '-Denable_tools=false', '-Denable_examples=false',
                           '-Denable_tests=false', '-Denable_docs=false'],
-                'freetype': ['-Dharfbuzz=disabled', '-Dbrotli=disabled', '-Dbzip2=disabled', '-Dpng=disabled', '-Dzlib=internal', '-Dtests=disabled'],
+                'freetype': ['-Dharfbuzz=disabled', '-Dbrotli=disabled', '-Dbzip2=disabled', '-Dpng=disabled',
+                             '-Dzlib=internal', '-Dmmap=enabled', '-Dtests=disabled'],
                 'fribidi': ['-Ddocs=false', '-Dbin=false', '-Dtests=false'],
                 'harfbuzz': ['-Dglib=disabled', '-Dgobject=disabled', '-Dcairo=disabled', '-Dchafa=disabled',
                              '-Dicu=disabled', '-Dfreetype=disabled', '-Dtests=disabled', '-Dutilities=disabled',
                              '-Ddocs=disabled', '-Dintrospection=disabled', '-Dwith_libstdcxx=false'],
                 'libass': ['-Dfontconfig=disabled', '-Ddirectwrite=disabled', '-Dcoretext=disabled',
-                           '-Drequire-system-font-provider=false', '-Dlibunibreak=enabled'],
+                           '-Drequire-system-font-provider=false', '-Dlibunibreak=enabled',
+                           f'-Dasm={"enabled" if abi == "arm64-v8a" else "disabled"}'],
                 'libplacebo': ['-Dvulkan=disabled', '-Dopengl=enabled', '-Dgl-proc-addr=enabled',
                               '-Dglslang=disabled', '-Dshaderc=disabled', '-Dlcms=disabled', '-Dlibdovi=disabled',
                               '-Ddovi=enabled', '-Dunwind=disabled', '-Dxxhash=disabled', '-Ddemos=false', '-Dtests=false',
@@ -340,7 +455,7 @@ set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
                         '-Dlua=disabled', '-Djavascript=disabled', '-Dvulkan=disabled', '-Dgl=enabled',
                         '-Degl-android=enabled', '-Dandroid-media-ndk=disabled', '-Diconv=disabled',
                         '-Dmanpage-build=disabled', '-Dlibavdevice=disabled', '-Dx11=disabled',
-                        '-Dwayland=disabled', '-Dopensles=enabled', '-Dzlib=enabled'],
+                        '-Dwayland=disabled', '-Dopensles=enabled', '-Dvector=enabled', '-Dzlib=enabled'],
             }[name]
             setup = [meson_bin, 'setup', build_dir, source, f'--cross-file={cross}',
                      f'--prefix={prefix}', '--libdir=lib', '--buildtype=release', '-Ddefault_library=static',

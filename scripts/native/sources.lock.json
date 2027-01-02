@@ -387,6 +387,16 @@
       "purpose": "Delete completed OpenGL transfer fences before dispatching callbacks."
     },
     {
+      "script": "scripts/native/libass_asm_align.py",
+      "target": "libass",
+      "files": [
+        "libass/aarch64/blend_bitmaps.S",
+        "libass/aarch64/blur.S",
+        "libass/aarch64/rasterizer.S"
+      ],
+      "purpose": "Fix AArch64 ELF .align power-of-two exponent (align=16 -> align=4 for 16-byte constant alignment) so arm64-v8a NEON assembly builds cleanly without 64 KiB .rodata alignment."
+    },
+    {
       "script": "scripts/native/embed-sub-overlay.py",
       "target": "mpv",
       "files": [

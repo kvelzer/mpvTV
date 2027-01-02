@@ -13,6 +13,7 @@ import io.github.kvelzer.mpvtv.core.NetworkRequest;
 import io.github.kvelzer.mpvtv.core.PlaybackStateStore;
 import io.github.kvelzer.mpvtv.core.SubtitleRepository;
 import io.github.kvelzer.mpvtv.player.PlaybackSession;
+import io.github.kvelzer.mpvtv.player.SmbStreamProxy;
 public final class PlaybackService extends Service {
   private final Handler handler = new Handler(Looper.getMainLooper());
   private MediaSession mediaSession;
@@ -117,7 +118,10 @@ public final class PlaybackService extends Service {
         if (s != null) skipSession(s, -1);
       }
       public void onStop() {
+        PlaybackSession stopping = PlaybackSession.current();
+        Uri stoppingUri = stopping != null ? stopping.uri : null;
         PlaybackSession.stop();
+        if (stoppingUri != null) SmbStreamProxy.stopIfMatches(stoppingUri.toString());
         stopSelf();
       }
     });
@@ -160,7 +164,9 @@ public final class PlaybackService extends Service {
     if (intent != null && "stop".equals(intent.getAction())) {
       int targetId = intent.getIntExtra("session_identity", 0);
       if (targetId == 0 || System.identityHashCode(s) == targetId) {
+        Uri stoppingUri = s.uri;
         PlaybackSession.stop();
+        if (stoppingUri != null) SmbStreamProxy.stopIfMatches(stoppingUri.toString());
         stopSelf();
       }
       return START_NOT_STICKY;

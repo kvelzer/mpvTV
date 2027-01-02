@@ -9,7 +9,7 @@
    dirty-row clearing, and VOCTRL_RESET support.
 2. vo.c: clear request_redraw under VO_CAP_NORETAIN and refresh subtitle overlay
    while paused without CPU spin.
-3. ao_audiotrack.c: lock-safe stop()/set_pause(), 0-byte underrun wait, and
+3. ao_audiotrack.c: lock-safe stop()/set_pause(), monotonic PCM timestamps, 0-byte underrun wait, and
    8-channel HBR IEC61937 channel mask for TrueHD / DTS-HD MA.
 4. ao_opensles.c: reject SPDIF passthrough formats early.
 5. demux.c, demux.h, packet.h and demux_mkv.c: reuse bounded network track queues.
@@ -40,6 +40,9 @@ VO_EMBED_HEADER = """#include <libavcodec/mediacodec.h>
 #include <math.h>
 #include <pthread.h>
 #include <string.h>
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include "common/common.h"
 #include "sub/osd.h"
@@ -90,27 +93,54 @@ void mpvtv_set_embed_sub_video_rect(int left, int top, int right, int bottom, in
     pthread_mutex_unlock(&g_sub_win_mutex);
 }
 
-static inline uint32_t blend_premul_rgba(uint32_t dst, unsigned sr, unsigned sg, unsigned sb, unsigned sa)
+/* MPVTV_OVERLAY_BLEND_BEGIN */
+static inline unsigned div255_round(unsigned p)
 {
+    /* Exact identity for all p = a * b with a, b in [0, 255]: matches (p + 127u) / 255u. */
+    unsigned t = p + 128u;
+    return (t + (t >> 8)) >> 8;
+}
+
+static inline uint32_t blend_premul_packed(uint32_t dst, uint32_t src_px)
+{
+    unsigned sa = src_px >> 24;
     if (sa == 0)
         return dst;
-    if (sa == 255)
-        return (sr & 0xFFu) | ((sg & 0xFFu) << 8) | ((sb & 0xFFu) << 16) | (255u << 24);
+    if (sa == 255u || dst == 0)
+        return src_px;
     unsigned inv = 255u - sa;
-    unsigned dr = dst & 0xFFu;
-    unsigned dg = (dst >> 8) & 0xFFu;
-    unsigned db = (dst >> 16) & 0xFFu;
-    unsigned da = (dst >> 24) & 0xFFu;
-    unsigned or_ = sr + ((dr * inv + 127u) / 255u);
-    unsigned og  = sg + ((dg * inv + 127u) / 255u);
-    unsigned ob  = sb + ((db * inv + 127u) / 255u);
-    unsigned oa  = sa + ((da * inv + 127u) / 255u);
+    /* inv <= 254 => max lane is 255 * 254 + 128 = 64898 (0xFD82); adding (>>8) yields <= 0xFE7F (no carry). */
+    uint32_t rb = (dst & 0x00FF00FFu) * inv + 0x00800080u;
+    rb = ((rb + ((rb >> 8) & 0x00FF00FFu)) >> 8) & 0x00FF00FFu;
+    uint32_t ga = ((dst >> 8) & 0x00FF00FFu) * inv + 0x00800080u;
+    ga = ((ga + ((ga >> 8) & 0x00FF00FFu)) >> 8) & 0x00FF00FFu;
+    unsigned or_ = (src_px & 0xFFu) + (rb & 0xFFu);
+    unsigned og  = ((src_px >> 8) & 0xFFu) + (ga & 0xFFu);
+    unsigned ob  = ((src_px >> 16) & 0xFFu) + (rb >> 16);
+    unsigned oa  = sa + (ga >> 16);
     if (or_ > 255u) or_ = 255u;
     if (og  > 255u) og  = 255u;
     if (ob  > 255u) ob  = 255u;
     if (oa  > 255u) oa  = 255u;
     return or_ | (og << 8) | (ob << 16) | (oa << 24);
 }
+
+static inline uint32_t blend_premul_rgba(uint32_t dst, unsigned sr, unsigned sg, unsigned sb, unsigned sa)
+{
+    if (sa == 0)
+        return dst;
+    uint32_t src_px = (sr & 0xFFu) | ((sg & 0xFFu) << 8) | ((sb & 0xFFu) << 16) | ((sa & 0xFFu) << 24);
+    return blend_premul_packed(dst, src_px);
+}
+
+#if defined(__ARM_NEON) || defined(__aarch64__)
+static inline uint8x8_t div255_round_u16_to_u8(uint16x8_t p)
+{
+    uint16x8_t t = vaddq_u16(p, vdupq_n_u16(128));
+    uint16x8_t r = vshrq_n_u16(vaddq_u16(t, vshrq_n_u16(t, 8)), 8);
+    return vmovn_u16(r);
+}
+#endif
 
 static void draw_part_bgra(uint32_t *dst_bits, int dst_stride_px, int dst_w, int dst_h,
                            const struct sub_bitmap *part)
@@ -128,17 +158,43 @@ static void draw_part_bgra(uint32_t *dst_bits, int dst_stride_px, int dst_w, int
         return;
     const uint8_t *src_base = (const uint8_t *)part->bitmap;
     if (dw == sw && dh == sh) {
+        int span = x1 - x0;
+        int sx_off = x0 - part->x;
         for (int dy = y0; dy < y1; dy++) {
-            const uint32_t *src = (const uint32_t *)(src_base + (size_t)(dy - part->y) * (size_t)part->stride);
-            uint32_t *dst = dst_bits + (size_t)dy * (size_t)dst_stride_px;
-            for (int dx = x0; dx < x1; dx++) {
-                uint32_t px = src[dx - part->x];
-                unsigned sa = (px >> 24) & 0xFFu;
+            const uint8_t *src_row = src_base + (size_t)(dy - part->y) * (size_t)part->stride + (size_t)sx_off * 4u;
+            uint32_t *dst = dst_bits + (size_t)dy * (size_t)dst_stride_px + x0;
+            int i = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+            uint8x8_t v_255 = vdup_n_u8(255);
+            while (i + 8 <= span) {
+                uint8x8x4_t s = vld4_u8(src_row + (size_t)i * 4u);
+                uint8x8_t sa = s.val[3];
+                if (vget_lane_u64(vreinterpret_u64_u8(sa), 0) == 0) {
+                    i += 8;
+                    continue;
+                }
+                uint8x8x4_t d = vld4_u8((const uint8_t *)(dst + i));
+                uint8x8_t inv = vsub_u8(v_255, sa);
+                uint8x8_t nonzero = vtst_u8(sa, sa);
+                uint8x8_t sr = vand_u8(s.val[2], nonzero);
+                uint8x8_t sg = vand_u8(s.val[1], nonzero);
+                uint8x8_t sb = vand_u8(s.val[0], nonzero);
+                uint8x8x4_t out;
+                out.val[0] = vqadd_u8(sr, div255_round_u16_to_u8(vmull_u8(d.val[0], inv)));
+                out.val[1] = vqadd_u8(sg, div255_round_u16_to_u8(vmull_u8(d.val[1], inv)));
+                out.val[2] = vqadd_u8(sb, div255_round_u16_to_u8(vmull_u8(d.val[2], inv)));
+                out.val[3] = vqadd_u8(sa, div255_round_u16_to_u8(vmull_u8(d.val[3], inv)));
+                vst4_u8((uint8_t *)(dst + i), out);
+                i += 8;
+            }
+#endif
+            for (; i < span; i++) {
+                uint32_t px;
+                memcpy(&px, src_row + (size_t)i * 4u, 4);
+                unsigned sa = px >> 24;
                 if (!sa) continue;
-                unsigned sr = (px >> 16) & 0xFFu;
-                unsigned sg = (px >> 8) & 0xFFu;
-                unsigned sb = px & 0xFFu;
-                dst[dx] = blend_premul_rgba(dst[dx], sr, sg, sb, sa);
+                uint32_t spx = ((px >> 16) & 0xFFu) | (px & 0xFF00FF00u) | ((px & 0xFFu) << 16);
+                dst[i] = blend_premul_packed(dst[i], spx);
             }
         }
     } else {
@@ -204,22 +260,79 @@ static void draw_part_libass(uint32_t *dst_bits, int dst_stride_px, int dst_w, i
     unsigned ca = 255u - (color & 0xFFu);
     if (!ca)
         return;
+    int span = x1 - x0;
+    int sx_off = x0 - part->x;
     const uint8_t *src_base = (const uint8_t *)part->bitmap;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    uint8x8_t v_cr = vdup_n_u8((uint8_t)cr);
+    uint8x8_t v_cg = vdup_n_u8((uint8_t)cg);
+    uint8x8_t v_cb = vdup_n_u8((uint8_t)cb);
+    uint8x8_t v_ca = vdup_n_u8((uint8_t)ca);
+    uint8x8_t v_255 = vdup_n_u8(255);
+#endif
     for (int dy = y0; dy < y1; dy++) {
-        const uint8_t *src = src_base + (size_t)(dy - part->y) * (size_t)part->stride;
-        uint32_t *dst = dst_bits + (size_t)dy * (size_t)dst_stride_px;
-        for (int dx = x0; dx < x1; dx++) {
-            unsigned mask = src[dx - part->x];
+        const uint8_t *src = src_base + (size_t)(dy - part->y) * (size_t)part->stride + sx_off;
+        uint32_t *dst = dst_bits + (size_t)dy * (size_t)dst_stride_px + x0;
+        int i = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        while (i + 8 <= span) {
+            uint64_t m8;
+            memcpy(&m8, src + i, 8);
+            if (m8 == 0) {
+                i += 8;
+                continue;
+            }
+            uint8x8_t mask = vld1_u8(src + i);
+            uint8x8_t sa = (ca == 255u) ? mask : div255_round_u16_to_u8(vmull_u8(mask, v_ca));
+            uint8x8_t sr = div255_round_u16_to_u8(vmull_u8(sa, v_cr));
+            uint8x8_t sg = div255_round_u16_to_u8(vmull_u8(sa, v_cg));
+            uint8x8_t sb = div255_round_u16_to_u8(vmull_u8(sa, v_cb));
+            uint8x8x4_t d = vld4_u8((const uint8_t *)(dst + i));
+            uint8x8_t inv = vsub_u8(v_255, sa);
+            uint8x8x4_t out;
+            out.val[0] = vqadd_u8(sr, div255_round_u16_to_u8(vmull_u8(d.val[0], inv)));
+            out.val[1] = vqadd_u8(sg, div255_round_u16_to_u8(vmull_u8(d.val[1], inv)));
+            out.val[2] = vqadd_u8(sb, div255_round_u16_to_u8(vmull_u8(d.val[2], inv)));
+            out.val[3] = vqadd_u8(sa, div255_round_u16_to_u8(vmull_u8(d.val[3], inv)));
+            vst4_u8((uint8_t *)(dst + i), out);
+            i += 8;
+        }
+#else
+        while (i + 8 <= span) {
+            uint64_t m8;
+            memcpy(&m8, src + i, 8);
+            if (m8 == 0) {
+                i += 8;
+                continue;
+            }
+            for (int k = 0; k < 8; k++) {
+                unsigned mask = src[i + k];
+                if (!mask) continue;
+                unsigned sa = (ca == 255u) ? mask : div255_round(ca * mask);
+                if (!sa) continue;
+                unsigned sr = div255_round(cr * sa);
+                unsigned sg = div255_round(cg * sa);
+                unsigned sb = div255_round(cb * sa);
+                uint32_t spx = sr | (sg << 8) | (sb << 16) | (sa << 24);
+                dst[i + k] = blend_premul_packed(dst[i + k], spx);
+            }
+            i += 8;
+        }
+#endif
+        for (; i < span; i++) {
+            unsigned mask = src[i];
             if (!mask) continue;
-            unsigned sa = (ca * mask + 127u) / 255u;
+            unsigned sa = (ca == 255u) ? mask : div255_round(ca * mask);
             if (!sa) continue;
-            unsigned sr = (cr * sa + 127u) / 255u;
-            unsigned sg = (cg * sa + 127u) / 255u;
-            unsigned sb = (cb * sa + 127u) / 255u;
-            dst[dx] = blend_premul_rgba(dst[dx], sr, sg, sb, sa);
+            unsigned sr = div255_round(cr * sa);
+            unsigned sg = div255_round(cg * sa);
+            unsigned sb = div255_round(cb * sa);
+            uint32_t spx = sr | (sg << 8) | (sb << 16) | (sa << 24);
+            dst[i] = blend_premul_packed(dst[i], spx);
         }
     }
 }
+/* MPVTV_OVERLAY_BLEND_END */
 
 static void clear_sub_window(ANativeWindow *win)
 {
@@ -519,6 +632,51 @@ VO_C_NEW = """static void do_redraw(struct vo *vo)
         return;
     }"""
 
+AUDIOTRACK_CLOCK = """/* Modified 2027-01-01 by kvelzer for mpvTV: match the AudioTimestamp clock. */
+#include <time.h>
+
+// AudioTimestamp.nanoTime uses CLOCK_MONOTONIC, whereas mp_raw_time_ns()
+// can use CLOCK_MONOTONIC_RAW. Only the polling interval uses mpv time.
+static bool estimate_pcm_position(uint32_t *pos, int64_t stamp, int rate)
+{
+    struct timespec ts;
+    if (stamp <= 0 || rate <= 0 || clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+        return false;
+
+    const int64_t second = 1000000000;
+    int64_t now = (int64_t)ts.tv_sec * second + ts.tv_nsec;
+    // Allow one second of jitter beyond the stable three-second poll.
+    if (stamp > now || now - stamp > 4 * second)
+        return false;
+
+    // AudioTrack positions wrap modulo 2^32, including during extrapolation.
+    *pos += (uint32_t)((now - stamp) * rate / second);
+    return true;
+}
+
+"""
+
+AUDIOTRACK_POSITION_OLD = """        uint32_t fpos = pos;
+        int64_t time = MP_JNI_GET_LONG(p->timestamp, AudioTimestamp.nanoTime);
+        if (time == 0)
+            fpos = pos = 0;
+        if (fpos != 0 && time != 0 && state == AudioTrack.PLAYSTATE_PLAYING) {
+            double diff = (double)(now - time) / 1e9;
+            pos += diff * ao->samplerate;
+        }
+        //MP_VERBOSE(ao, "position = %u via getTimestamp (state = %d / fpos= %u / time= %"PRId64")\\n", pos, state, fpos, time);
+    } else {"""
+
+AUDIOTRACK_POSITION_NEW = """        int64_t stamp = MP_JNI_GET_LONG(p->timestamp, AudioTimestamp.nanoTime);
+        if (state == AudioTrack.PLAYSTATE_PLAYING &&
+            (!pos || !estimate_pcm_position(&pos, stamp, ao->samplerate))) {
+            // Use the ordinary playback head and retry on the next write.
+            p->timestamp_set = false;
+            p->timestamp_fetched = 0;
+        }
+    }
+    if (!p->timestamp_set) {"""
+
 AUDIOTRACK_PRIV_OLD = """    bool thread_terminate;
     bool thread_created;"""
 
@@ -707,6 +865,9 @@ static bool set_pause(struct ao *ao, bool paused)
         MP_JNI_EXCEPTION_LOG(ao);
         mp_mutex_lock(&p->lock);
         p->paused = true;
+        // A pre-pause timestamp cannot account for time spent paused.
+        p->timestamp_set = false;
+        p->timestamp_fetched = 0;
         mp_cond_signal(&p->wakeup);
         mp_mutex_unlock(&p->lock);
     } else {
@@ -1340,6 +1501,9 @@ def expected(source):
     vo_c = b"/* Modified 2026-12-29 by kvelzer for mpvTV: VO_CAP_NORETAIN paused subtitle redraw handling. */\n" + replace_once(originals["video/out/vo.c"], VO_C_OLD, VO_C_NEW, "video/out/vo.c:do_redraw")
 
     ao_at = b"/* Modified 2026-12-29 by kvelzer for mpvTV: lock-safe AudioTrack pause/stop and 8-ch HBR mask. */\n#include <string.h>\n" + originals["audio/out/ao_audiotrack.c"]
+    position = "static uint32_t AudioTrack_getPlaybackHeadPosition(struct ao *ao)"
+    ao_at = replace_once(ao_at, position, AUDIOTRACK_CLOCK + position, "audio/out/ao_audiotrack.c:clock")
+    ao_at = replace_once(ao_at, AUDIOTRACK_POSITION_OLD, AUDIOTRACK_POSITION_NEW, "audio/out/ao_audiotrack.c:position")
     ao_at = replace_once(ao_at, AUDIOTRACK_PRIV_OLD, AUDIOTRACK_PRIV_NEW, "audio/out/ao_audiotrack.c:priv")
     ao_at = replace_once(ao_at, AUDIOTRACK_THREAD_OLD, AUDIOTRACK_THREAD_NEW, "audio/out/ao_audiotrack.c:ao_thread")
     ao_at = replace_once(ao_at, AUDIOTRACK_HBR_OLD, AUDIOTRACK_HBR_NEW, "audio/out/ao_audiotrack.c:hbr_mask")

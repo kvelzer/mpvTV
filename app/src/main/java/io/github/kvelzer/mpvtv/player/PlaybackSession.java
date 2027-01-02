@@ -174,9 +174,13 @@ public final class PlaybackSession {
     awaitPendingTeardown();
     DirectoryMutationGuard.SessionLease lease = DirectoryMutationGuard.acquireSession(c);
     boolean constructionStarted = false;
+    Uri replacedUri = current != null ? current.uri : null;
     try {
       if (current != null) current.close();
       current = null;
+      if (replacedUri != null && !SmbStreamProxy.sameProxyToken(replacedUri.toString(), uri.toString())) {
+        SmbStreamProxy.stopIfMatches(replacedUri.toString());
+      }
       constructionStarted = true;
       current = new PlaybackSession(c, uri, title, decoder, request, lease);
       return current;

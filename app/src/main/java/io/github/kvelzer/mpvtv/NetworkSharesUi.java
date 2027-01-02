@@ -334,8 +334,11 @@ public final class NetworkSharesUi {
                                   final List<Smb2Client.Entry> siblings) {
     final AlertDialog progress = showLoading(activity, "Opening " + file.name + "…");
     WORKER.execute(() -> {
+      if (activity.isFinishing() || activity.isDestroyed()) return;
+      SmbStreamProxy createdProxy = null;
       try {
-        SmbStreamProxy proxy = SmbStreamProxy.startForShare(share, shareName);
+        final SmbStreamProxy proxy = SmbStreamProxy.startForShare(share, shareName);
+        createdProxy = proxy;
         String videoUrl = proxy.register(file.path, file.name);
         ArrayList<String> subUrls = new ArrayList<>();
         String mediaStem = stem(file.name);
@@ -352,9 +355,19 @@ public final class NetworkSharesUi {
         if (!subUrls.isEmpty()) intent.putExtra("subs", subUrls.toArray(new String[0]));
         activity.runOnUiThread(() -> {
           if (progress.isShowing()) progress.dismiss();
-          if (!activity.isFinishing() && !activity.isDestroyed()) activity.startActivity(intent);
+          if (!activity.isFinishing() && !activity.isDestroyed()) {
+            try {
+              activity.startActivity(intent);
+            } catch (RuntimeException ex) {
+              SmbStreamProxy.stopIfActive(proxy);
+              Ui.message(activity, "Could not open SMB file");
+            }
+          } else {
+            SmbStreamProxy.stopIfActive(proxy);
+          }
         });
       } catch (Exception ex) {
+        if (createdProxy != null) SmbStreamProxy.stopIfActive(createdProxy);
         final String msg = ex.getMessage() == null ? "Could not open SMB file" : ex.getMessage();
         activity.runOnUiThread(() -> {
           if (progress.isShowing()) progress.dismiss();

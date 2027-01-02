@@ -3,6 +3,8 @@
 
 package io.github.kvelzer.mpvtv.core;
 
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.Closeable;
 import java.io.DataInputStream;
@@ -20,6 +22,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.locks.ReentrantLock;
 import javax.crypto.Cipher;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
@@ -32,6 +35,8 @@ import javax.crypto.spec.SecretKeySpec;
 public final class Smb2Client implements Closeable {
   private static final int CONNECT_TIMEOUT_MS = 10000;
   private static final int READ_TIMEOUT_MS = 20000;
+  private static final int CLOSE_HANDLE_TIMEOUT_MS = 1000;
+  private static final int CLOSE_LOGOFF_TIMEOUT_MS = 500;
 
   private static final short CMD_NEGOTIATE = 0x0000;
   private static final short CMD_SESSION_SETUP = 0x0001;
@@ -50,10 +55,43 @@ public final class Smb2Client implements Closeable {
   private static final int STATUS_END_OF_FILE = 0xC0000011;
   private static final int STATUS_PENDING = 0x00000103;
   private static final int STATUS_BUFFER_OVERFLOW = 0x80000005;
+  private static final int STATUS_NETWORK_NAME_DELETED = 0xC00000C9;
+  private static final int STATUS_USER_SESSION_DELETED = 0xC0000203;
+  private static final int STATUS_NETWORK_SESSION_EXPIRED = 0xC000035C;
 
   private static final int SMB2_FLAGS_SIGNED = 0x00000008;
   private static final int SMB2_SEC_SIGNING_REQUIRED = 0x0002;
   private static final int FILE_ATTRIBUTE_DIRECTORY = 0x00000010;
+
+  /** Non-blocking cancellation hook that can abort even an in-progress TCP connect/handshake. */
+  public static final class CancelToken {
+    private volatile boolean canceled;
+    private volatile Socket pendingSocket;
+
+    public void cancel() {
+      canceled = true;
+      Socket s = pendingSocket;
+      if (s != null) {
+        try { s.close(); } catch (IOException ignored) { }
+      }
+    }
+
+    public boolean isCanceled() {
+      return canceled;
+    }
+
+    void attach(Socket s) throws IOException {
+      pendingSocket = s;
+      if (canceled) {
+        try { s.close(); } catch (IOException ignored) { }
+        throw new IOException("SMB connect canceled");
+      }
+    }
+
+    void detach(Socket s) {
+      if (pendingSocket == s) pendingSocket = null;
+    }
+  }
 
   public static final class Entry {
     public final String name;
@@ -74,7 +112,8 @@ public final class Smb2Client implements Closeable {
     private final int treeId;
     private final byte[] fileId;
     public final long length;
-    private boolean closed;
+    private volatile boolean closed;
+    private volatile boolean closedCleanly;
 
     FileHandle(Smb2Client client, int treeId, byte[] fileId, long length) {
       this.client = client;
@@ -88,10 +127,21 @@ public final class Smb2Client implements Closeable {
       return client.readFile(treeId, fileId, offset, buffer, bufferOffset, maxLen);
     }
 
-    @Override public void close() {
-      if (closed) return;
+    /** Close the remote file handle and report whether the SMB2 CLOSE succeeded cleanly. */
+    public boolean closeCleanly() {
+      if (closed) return closedCleanly;
       closed = true;
-      try { client.closeHandle(treeId, fileId); } catch (IOException ignored) { }
+      try {
+        client.closeHandle(treeId, fileId);
+        closedCleanly = !client.isTainted();
+      } catch (IOException ignored) {
+        closedCleanly = false;
+      }
+      return closedCleanly;
+    }
+
+    @Override public void close() {
+      closeCleanly();
     }
   }
 
@@ -101,6 +151,18 @@ public final class Smb2Client implements Closeable {
   private final DataInputStream in;
   private final OutputStream out;
   private final SecureRandom random = new SecureRandom();
+  private final ReentrantLock ioLock = new ReentrantLock();
+
+  // Fixed per-client scratch storage (guarded by ioLock) to avoid per-READ allocations.
+  private final byte[] readReqFrame = new byte[4 + 64 + 49];
+  private final byte[] readSignBuf = new byte[64 + 49];
+  private final byte[] hdrBuf = new byte[64];
+  private final byte[] readRespHdr = new byte[16];
+  private final byte[] drainBuf = new byte[4096];
+  private final byte[] netBiosHdr = new byte[4];
+
+  private volatile boolean closed;
+  private volatile boolean tainted;
 
   private long messageId;
   private long sessionId;
@@ -111,198 +173,423 @@ public final class Smb2Client implements Closeable {
   private boolean signingRequired;
   private byte[] signingKey;
 
-  private Smb2Client(String host, int port) throws IOException {
+  private Smb2Client(String host, int port, CancelToken cancelToken) throws IOException {
     this.host = host;
     this.port = port > 0 ? port : 445;
     this.socket = new Socket();
-    this.socket.connect(new InetSocketAddress(this.host, this.port), CONNECT_TIMEOUT_MS);
-    this.socket.setSoTimeout(READ_TIMEOUT_MS);
-    this.socket.setTcpNoDelay(true);
-    this.in = new DataInputStream(socket.getInputStream());
-    this.out = socket.getOutputStream();
+    if (cancelToken != null) cancelToken.attach(this.socket);
+    try {
+      this.socket.connect(new InetSocketAddress(this.host, this.port), CONNECT_TIMEOUT_MS);
+      this.socket.setSoTimeout(READ_TIMEOUT_MS);
+      this.socket.setTcpNoDelay(true);
+      this.in = new DataInputStream(new BufferedInputStream(socket.getInputStream(), 8192));
+      this.out = new BufferedOutputStream(socket.getOutputStream(), 4096);
+    } catch (IOException | RuntimeException ex) {
+      if (cancelToken != null) cancelToken.detach(this.socket);
+      try { this.socket.close(); } catch (IOException ignored) { }
+      throw ex;
+    }
   }
 
   public static Smb2Client connect(String host, int port, String username, String password, String domain)
       throws IOException {
-    Smb2Client client = new Smb2Client(host, port);
+    return connect(host, port, username, password, domain, null);
+  }
+
+  public static Smb2Client connect(String host, int port, String username, String password, String domain,
+                                   CancelToken cancelToken) throws IOException {
+    Smb2Client client = new Smb2Client(host, port, cancelToken);
     try {
       client.negotiate();
       client.sessionSetup(username, password, domain);
       return client;
     } catch (IOException | RuntimeException ex) {
-      client.close();
+      client.abort();
       throw ex;
+    } finally {
+      if (cancelToken != null) cancelToken.detach(client.socket);
     }
   }
 
   public static Smb2Client connect(NetworkShareStore.Share share) throws IOException {
-    return connect(share.host, share.port, share.username, share.password, share.domain);
+    return connect(share.host, share.port, share.username, share.password, share.domain, null);
   }
 
-  public synchronized int connectTree(String shareName) throws IOException {
-    String clean = shareName == null ? "" : shareName.replace('/', '\\').replaceAll("^\\\\+|\\\\+$", "");
-    if (clean.isEmpty()) throw new IOException("SMB share name is empty");
-    byte[] pathBytes = ("\\\\" + host + "\\" + clean).getBytes(StandardCharsets.UTF_16LE);
-    ByteBuffer body = leBuffer(8 + pathBytes.length);
-    body.putShort((short) 9); // StructureSize
-    body.putShort((short) 0); // Reserved
-    body.putShort((short) (64 + 8)); // PathOffset
-    body.putShort((short) pathBytes.length);
-    body.put(pathBytes);
-    byte[] resp = transceive(CMD_TREE_CONNECT, 0, body.array(), 1);
-    int status = getIntLE(resp, 8);
-    if (status != STATUS_SUCCESS)
-      throw new IOException("Cannot connect to SMB share '" + clean + "' (0x" + Integer.toHexString(status) + ")");
-    return getIntLE(resp, 36);
+  public static Smb2Client connect(NetworkShareStore.Share share, CancelToken cancelToken) throws IOException {
+    return connect(share.host, share.port, share.username, share.password, share.domain, cancelToken);
   }
 
-  public synchronized void disconnectTree(int treeId) {
-    if (treeId == 0) return;
+  /** True if transport framing, session state, or socket integrity can no longer be trusted. */
+  public boolean isTainted() {
+    return tainted || closed || socket.isClosed();
+  }
+
+  public boolean isClosed() {
+    return closed || socket.isClosed();
+  }
+
+  /**
+   * Immediately abort any blocked socket I/O without acquiring ioLock or sending network traffic.
+   * Safe to invoke from any thread (including UI teardown paths).
+   */
+  public void abort() {
+    closed = true;
+    tainted = true;
+    try { socket.close(); } catch (IOException ignored) { }
+  }
+
+  public int connectTree(String shareName) throws IOException {
+    ioLock.lock();
     try {
+      if (closed) throw new IOException("SMB client closed");
+      String clean = shareName == null ? "" : shareName.replace('/', '\\').replaceAll("^\\\\+|\\\\+$", "");
+      if (clean.isEmpty()) throw new IOException("SMB share name is empty");
+      byte[] pathBytes = ("\\\\" + host + "\\" + clean).getBytes(StandardCharsets.UTF_16LE);
+      ByteBuffer body = leBuffer(8 + pathBytes.length);
+      body.putShort((short) 9); // StructureSize
+      body.putShort((short) 0); // Reserved
+      body.putShort((short) (64 + 8)); // PathOffset
+      body.putShort((short) pathBytes.length);
+      body.put(pathBytes);
+      byte[] resp = transceive(CMD_TREE_CONNECT, 0, body.array(), 1);
+      int status = getIntLE(resp, 8);
+      if (status != STATUS_SUCCESS) {
+        if (isSessionOrTreeExpired(status)) tainted = true;
+        throw new IOException("Cannot connect to SMB share '" + clean + "' (0x" + Integer.toHexString(status) + ")");
+      }
+      if (resp.length < 64 + 16 || (getShortLE(resp, 64) & 0xFFFF) != 16) {
+        throw taint(new IOException("Malformed SMB2 TREE_CONNECT response (len=" + resp.length + ")"));
+      }
+      return getIntLE(resp, 36);
+    } finally {
+      ioLock.unlock();
+    }
+  }
+
+  public void disconnectTree(int treeId) {
+    if (treeId == 0 || closed || tainted) return;
+    ioLock.lock();
+    try {
+      if (closed || tainted || socket.isClosed()) return;
       ByteBuffer body = leBuffer(4);
       body.putShort((short) 4);
       body.putShort((short) 0);
       transceive(CMD_TREE_DISCONNECT, treeId, body.array(), 1);
-    } catch (IOException ignored) { }
+    } catch (IOException ignored) {
+      tainted = true;
+    } finally {
+      ioLock.unlock();
+    }
   }
 
   /** Enumerate visible disk shares via IPC$\srvsvc NetShareEnumAll (level 1). */
-  public synchronized List<Entry> listShares() throws IOException {
-    int ipcTree = connectTree("IPC$");
-    byte[] pipeId = null;
+  public List<Entry> listShares() throws IOException {
+    ioLock.lock();
     try {
-      pipeId = create(ipcTree, "srvsvc", 0x0012019F, 0x00000007, 1, 0, false).fileId;
-      byte[] bindReq = buildRpcBind();
-      byte[] bindResp = pipeTransceive(ipcTree, pipeId, bindReq);
-      if (bindResp.length < 24 || (bindResp[2] & 0xFF) != 12) // BIND_ACK
-        throw new IOException("SMB share enumeration rejected by server");
-      byte[] enumReq = buildNetShareEnumAll(host);
-      byte[] enumResp = pipeTransceive(ipcTree, pipeId, enumReq);
-      return parseNetShareEnumAll(enumResp);
-    } finally {
-      if (pipeId != null) {
-        try { closeHandle(ipcTree, pipeId); } catch (IOException ignored) { }
-      }
-      disconnectTree(ipcTree);
-    }
-  }
-
-  public synchronized List<Entry> listDirectory(String shareName, String dirPath) throws IOException {
-    int treeId = connectTree(shareName);
-    byte[] dirHandle = null;
-    try {
-      String smbPath = normalizeSmbPath(dirPath);
-      dirHandle = create(treeId, smbPath, 0x00000081, 0x00000007, 1, 0x00000001, true).fileId;
-      List<Entry> dirs = new ArrayList<>();
-      List<Entry> files = new ArrayList<>();
-      byte[] pattern = "*".getBytes(StandardCharsets.UTF_16LE);
-      boolean first = true;
-      int outBufLen = Math.min(65536, Math.max(4096, maxTransactSize));
-      while (true) {
-        ByteBuffer body = leBuffer(32 + pattern.length);
-        body.putShort((short) 33); // StructureSize
-        body.put((byte) 0x25); // FileIdBothDirectoryInformation
-        body.put((byte) (first ? 0x01 : 0x00)); // SMB2_RESTART_SCANS on first call
-        body.putInt(0); // FileIndex
-        body.put(dirHandle); // FileId (16 bytes)
-        body.putShort((short) (64 + 32)); // FileNameOffset
-        body.putShort((short) pattern.length);
-        body.putInt(outBufLen);
-        body.put(pattern);
-        first = false;
-        byte[] resp = transceive(CMD_QUERY_DIRECTORY, treeId, body.array(), 1);
-        int status = getIntLE(resp, 8);
-        if (status == STATUS_NO_MORE_FILES) break;
-        if (status != STATUS_SUCCESS)
-          throw new IOException("SMB directory listing failed (0x" + Integer.toHexString(status) + ")");
-        int bufOff = getShortLE(resp, 64 + 2) & 0xFFFF;
-        int bufLen = getIntLE(resp, 64 + 4);
-        if (bufLen <= 0 || bufOff + bufLen > resp.length) break;
-        parseDirectoryEntries(resp, bufOff, bufLen, smbPath, dirs, files);
-      }
-      Comparator<Entry> byName = new Comparator<Entry>() {
-        @Override public int compare(Entry a, Entry b) {
-          return a.name.compareToIgnoreCase(b.name);
-        }
-      };
-      Collections.sort(dirs, byName);
-      Collections.sort(files, byName);
-      List<Entry> out = new ArrayList<>(dirs.size() + files.size());
-      out.addAll(dirs);
-      out.addAll(files);
-      return out;
-    } finally {
-      if (dirHandle != null) {
-        try { closeHandle(treeId, dirHandle); } catch (IOException ignored) { }
-      }
-      disconnectTree(treeId);
-    }
-  }
-
-  public synchronized FileHandle openFile(int treeId, String filePath) throws IOException {
-    String smbPath = normalizeSmbPath(filePath);
-    CreateResult created = create(treeId, smbPath, 0x00000081, 0x00000007, 1, 0x00000040, false);
-    return new FileHandle(this, treeId, created.fileId, created.endOfFile);
-  }
-
-  private synchronized int readFile(int treeId, byte[] fileId, long offset, byte[] dest, int destOff, int maxLen)
-      throws IOException {
-    if (maxLen <= 0) return 0;
-    int cap = dialect >= 0x0210 ? Math.min(maxReadSize, 512 * 1024) : Math.min(maxReadSize, 65536);
-    if (dialect >= 0x0210) {
-      int maxByCredits = Math.max(1, availableCredits) * 65536;
-      cap = Math.min(cap, maxByCredits);
-    }
-    int reqLen = Math.min(maxLen, Math.max(4096, cap));
-    int creditCharge = dialect >= 0x0210 ? Math.max(1, (reqLen + 65535) / 65536) : 1;
-    ByteBuffer body = leBuffer(49);
-    body.putShort((short) 49); // StructureSize
-    body.put((byte) 0); // Padding
-    body.put((byte) 0); // Flags
-    body.putInt(reqLen); // Length
-    body.putLong(offset); // Offset
-    body.put(fileId); // FileId (16 bytes)
-    body.putInt(0); // MinimumCount
-    body.putInt(0); // Channel
-    body.putInt(0); // RemainingBytes
-    body.putShort((short) 0); // ReadChannelInfoOffset
-    body.putShort((short) 0); // ReadChannelInfoLength
-    body.put((byte) 0); // Buffer (1 byte minimum)
-    byte[] resp = transceive(CMD_READ, treeId, body.array(), creditCharge);
-    int status = getIntLE(resp, 8);
-    if (status == STATUS_END_OF_FILE) return -1;
-    if (status != STATUS_SUCCESS)
-      throw new IOException("SMB read failed (0x" + Integer.toHexString(status) + ")");
-    int dataOffset = resp[64 + 2] & 0xFF;
-    int dataLen = getIntLE(resp, 64 + 4);
-    if (dataLen <= 0) return -1;
-    if (dataOffset + dataLen > resp.length)
-      throw new IOException("Truncated SMB read response");
-    int copy = Math.min(dataLen, maxLen);
-    System.arraycopy(resp, dataOffset, dest, destOff, copy);
-    return copy;
-  }
-
-  private synchronized void closeHandle(int treeId, byte[] fileId) throws IOException {
-    ByteBuffer body = leBuffer(24);
-    body.putShort((short) 24);
-    body.putShort((short) 0);
-    body.putInt(0);
-    body.put(fileId);
-    transceive(CMD_CLOSE, treeId, body.array(), 1);
-  }
-
-  @Override public synchronized void close() {
-    if (sessionId != 0 && !socket.isClosed()) {
+      if (closed) throw new IOException("SMB client closed");
+      int ipcTree = connectTree("IPC$");
+      byte[] pipeId = null;
       try {
-        ByteBuffer body = leBuffer(4);
-        body.putShort((short) 4);
+        pipeId = create(ipcTree, "srvsvc", 0x0012019F, 0x00000007, 1, 0, false).fileId;
+        byte[] bindReq = buildRpcBind();
+        byte[] bindResp = pipeTransceive(ipcTree, pipeId, bindReq);
+        if (bindResp.length < 24 || (bindResp[2] & 0xFF) != 12) // BIND_ACK
+          throw new IOException("SMB share enumeration rejected by server");
+        byte[] enumReq = buildNetShareEnumAll(host);
+        byte[] enumResp = pipeTransceive(ipcTree, pipeId, enumReq);
+        return parseNetShareEnumAll(enumResp);
+      } finally {
+        if (pipeId != null) {
+          try { closeHandle(ipcTree, pipeId); } catch (IOException ignored) { }
+        }
+        disconnectTree(ipcTree);
+      }
+    } finally {
+      ioLock.unlock();
+    }
+  }
+
+  public List<Entry> listDirectory(String shareName, String dirPath) throws IOException {
+    ioLock.lock();
+    try {
+      if (closed) throw new IOException("SMB client closed");
+      int treeId = connectTree(shareName);
+      byte[] dirHandle = null;
+      try {
+        String smbPath = normalizeSmbPath(dirPath);
+        dirHandle = create(treeId, smbPath, 0x00000081, 0x00000007, 1, 0x00000001, true).fileId;
+        List<Entry> dirs = new ArrayList<>();
+        List<Entry> files = new ArrayList<>();
+        byte[] pattern = "*".getBytes(StandardCharsets.UTF_16LE);
+        boolean first = true;
+        int outBufLen = Math.min(65536, Math.max(4096, maxTransactSize));
+        while (true) {
+          ByteBuffer body = leBuffer(32 + pattern.length);
+          body.putShort((short) 33); // StructureSize
+          body.put((byte) 0x25); // FileIdBothDirectoryInformation
+          body.put((byte) (first ? 0x01 : 0x00)); // SMB2_RESTART_SCANS on first call
+          body.putInt(0); // FileIndex
+          body.put(dirHandle); // FileId (16 bytes)
+          body.putShort((short) (64 + 32)); // FileNameOffset
+          body.putShort((short) pattern.length);
+          body.putInt(outBufLen);
+          body.put(pattern);
+          first = false;
+          byte[] resp = transceive(CMD_QUERY_DIRECTORY, treeId, body.array(), 1);
+          int status = getIntLE(resp, 8);
+          if (status == STATUS_NO_MORE_FILES) break;
+          if (status != STATUS_SUCCESS) {
+            if (isSessionOrTreeExpired(status)) tainted = true;
+            throw new IOException("SMB directory listing failed (0x" + Integer.toHexString(status) + ")");
+          }
+          int bufOff = getShortLE(resp, 64 + 2) & 0xFFFF;
+          int bufLen = getIntLE(resp, 64 + 4);
+          if (bufLen <= 0 || bufOff + bufLen > resp.length) break;
+          parseDirectoryEntries(resp, bufOff, bufLen, smbPath, dirs, files);
+        }
+        Comparator<Entry> byName = new Comparator<Entry>() {
+          @Override public int compare(Entry a, Entry b) {
+            return a.name.compareToIgnoreCase(b.name);
+          }
+        };
+        Collections.sort(dirs, byName);
+        Collections.sort(files, byName);
+        List<Entry> out = new ArrayList<>(dirs.size() + files.size());
+        out.addAll(dirs);
+        out.addAll(files);
+        return out;
+      } finally {
+        if (dirHandle != null) {
+          try { closeHandle(treeId, dirHandle); } catch (IOException ignored) { }
+        }
+        disconnectTree(treeId);
+      }
+    } finally {
+      ioLock.unlock();
+    }
+  }
+
+  public FileHandle openFile(int treeId, String filePath) throws IOException {
+    ioLock.lock();
+    try {
+      if (closed) throw new IOException("SMB client closed");
+      String smbPath = normalizeSmbPath(filePath);
+      CreateResult created = create(treeId, smbPath, 0x00000081, 0x00000007, 1, 0x00000040, false);
+      return new FileHandle(this, treeId, created.fileId, created.endOfFile);
+    } finally {
+      ioLock.unlock();
+    }
+  }
+
+  private int readFile(int treeId, byte[] fileId, long offset, byte[] dest, int destOff, int maxLen)
+      throws IOException {
+    if (dest == null) throw new NullPointerException("dest");
+    if (destOff < 0 || maxLen < 0 || maxLen > dest.length - destOff) {
+      throw new IndexOutOfBoundsException("Invalid read bounds");
+    }
+    if (maxLen == 0) return 0;
+    ioLock.lock();
+    try {
+      if (closed) throw new IOException("SMB client closed");
+      if (tainted) throw new IOException("SMB connection tainted");
+      int cap = dialect >= 0x0210 ? Math.min(maxReadSize, 512 * 1024) : Math.min(maxReadSize, 65536);
+      if (dialect >= 0x0210) {
+        int maxByCredits = Math.max(1, availableCredits) * 65536;
+        cap = Math.min(cap, maxByCredits);
+      }
+      int reqLen = Math.min(maxLen, Math.max(4096, cap));
+      int creditCharge = dialect >= 0x0210 ? Math.max(1, (reqLen + 65535) / 65536) : 1;
+
+      // Build coalesced NetBIOS(4) + SMB2 Header(64) + READ Body(49) into fixed scratch frame.
+      Arrays.fill(readReqFrame, (byte) 0);
+      int smbLen = 64 + 49;
+      readReqFrame[0] = 0;
+      readReqFrame[1] = (byte) ((smbLen >>> 16) & 0xFF);
+      readReqFrame[2] = (byte) ((smbLen >>> 8) & 0xFF);
+      readReqFrame[3] = (byte) (smbLen & 0xFF);
+
+      readReqFrame[4] = (byte) 0xFE;
+      readReqFrame[5] = 'S';
+      readReqFrame[6] = 'M';
+      readReqFrame[7] = 'B';
+      putShortLE(readReqFrame, 4 + 4, 64); // StructureSize
+      putShortLE(readReqFrame, 4 + 6, dialect >= 0x0210 ? creditCharge : 0);
+      putShortLE(readReqFrame, 4 + 12, CMD_READ);
+      putShortLE(readReqFrame, 4 + 14, Math.max(32, creditCharge)); // CreditRequest
+      boolean sign = signingKey != null;
+      putIntLE(readReqFrame, 4 + 16, sign ? SMB2_FLAGS_SIGNED : 0);
+      long expectedMsgId = messageId;
+      messageId += Math.max(1, creditCharge);
+      putLongLE(readReqFrame, 4 + 24, expectedMsgId);
+      putIntLE(readReqFrame, 4 + 36, treeId);
+      putLongLE(readReqFrame, 4 + 40, sessionId);
+
+      // SMB2 READ request body (offset 4 + 64 = 68)
+      putShortLE(readReqFrame, 68, 49); // StructureSize
+      putIntLE(readReqFrame, 68 + 4, reqLen); // Length
+      putLongLE(readReqFrame, 68 + 8, offset); // Offset
+      System.arraycopy(fileId, 0, readReqFrame, 68 + 16, 16); // FileId
+
+      if (sign) {
+        System.arraycopy(readReqFrame, 4, readSignBuf, 0, smbLen);
+        byte[] sig = computeSignature(dialect, signingKey, readSignBuf);
+        System.arraycopy(sig, 0, readReqFrame, 4 + 48, 16);
+      }
+
+      try {
+        out.write(readReqFrame, 0, readReqFrame.length);
+        out.flush();
+        availableCredits = Math.max(0, availableCredits - Math.max(1, creditCharge));
+
+        while (true) {
+          in.readFully(hdrBuf, 0, 4);
+          int b0 = hdrBuf[0] & 0xFF;
+          if (b0 != 0) throw taint(new IOException("Unexpected NetBIOS frame type: " + b0));
+          int packetLen = ((hdrBuf[1] & 0xFF) << 16) | ((hdrBuf[2] & 0xFF) << 8) | (hdrBuf[3] & 0xFF);
+          if (packetLen < 64 || packetLen > 16 * 1024 * 1024) {
+            throw taint(new IOException("Invalid SMB2 packet length: " + packetLen));
+          }
+          in.readFully(hdrBuf, 0, 64);
+          if (hdrBuf[0] != (byte) 0xFE || hdrBuf[1] != 'S' || hdrBuf[2] != 'M' || hdrBuf[3] != 'B') {
+            throw taint(new IOException("Invalid SMB2 response header"));
+          }
+          int respCmd = getShortLE(hdrBuf, 12) & 0xFFFF;
+          long respMsgId = getLongLE(hdrBuf, 24);
+          if (respCmd != CMD_READ || respMsgId != expectedMsgId) {
+            throw taint(new IOException("Mismatched SMB2 READ response (cmd=" + respCmd + " msgId=" + respMsgId + ")"));
+          }
+          int granted = getShortLE(hdrBuf, 14) & 0xFFFF;
+          if (granted > 0) availableCredits = Math.min(512, availableCredits + granted);
+          int status = getIntLE(hdrBuf, 8);
+          int flags = getIntLE(hdrBuf, 16);
+          int bodyLen = packetLen - 64;
+
+          if (status == STATUS_PENDING && (flags & 0x00000002) != 0) {
+            if (bodyLen > 0) drainFully(bodyLen);
+            continue;
+          }
+          if (status == STATUS_END_OF_FILE) {
+            if (bodyLen > 0) drainFully(bodyLen);
+            return -1;
+          }
+          if (status != STATUS_SUCCESS) {
+            tainted = true;
+            if (bodyLen > 0 && bodyLen <= 65536) {
+              try { drainFully(bodyLen); } catch (IOException ignored) { }
+            }
+            throw new IOException("SMB read failed (0x" + Integer.toHexString(status) + ")");
+          }
+          if (packetLen < 80) {
+            throw taint(new IOException("Truncated SMB read response header: " + packetLen));
+          }
+          in.readFully(readRespHdr, 0, 16);
+          if ((getShortLE(readRespHdr, 0) & 0xFFFF) != 17) {
+            throw taint(new IOException("Malformed SMB2 READ response structure size"));
+          }
+          int dataOffset = readRespHdr[2] & 0xFF;
+          int dataLen = getIntLE(readRespHdr, 4);
+          if (dataLen < 0) {
+            throw taint(new IOException("Negative SMB read length: " + dataLen));
+          }
+          if (dataLen == 0) {
+            if (packetLen > 80) drainFully(packetLen - 80);
+            return -1;
+          }
+          if (dataLen > reqLen) {
+            throw taint(new IOException(
+                "Oversized SMB read response: dataLen=" + dataLen + " reqLen=" + reqLen));
+          }
+          if (dataOffset < 80 || (long) dataOffset + (long) dataLen > (long) packetLen) {
+            throw taint(new IOException(
+                "Truncated SMB read response: offset=" + dataOffset + " dataLen=" + dataLen + " packetLen=" + packetLen));
+          }
+          int pad = dataOffset - 80;
+          if (pad > 0) drainFully(pad);
+          in.readFully(dest, destOff, dataLen);
+          int trailing = packetLen - dataOffset - dataLen;
+          if (trailing > 0) drainFully(trailing);
+          return dataLen;
+        }
+      } catch (IOException ex) {
+        tainted = true;
+        throw ex;
+      }
+    } finally {
+      ioLock.unlock();
+    }
+  }
+
+  private void closeHandle(int treeId, byte[] fileId) throws IOException {
+    ioLock.lock();
+    try {
+      if (closed || tainted) throw new IOException("SMB client closed");
+      socket.setSoTimeout(CLOSE_HANDLE_TIMEOUT_MS);
+      try {
+        ByteBuffer body = leBuffer(24);
+        body.putShort((short) 24);
         body.putShort((short) 0);
-        transceive(CMD_LOGOFF, 0, body.array(), 1);
-      } catch (IOException ignored) { }
-      sessionId = 0;
+        body.putInt(0);
+        body.put(fileId);
+        byte[] resp = transceive(CMD_CLOSE, treeId, body.array(), 1);
+        int status = getIntLE(resp, 8);
+        if (status != STATUS_SUCCESS) {
+          if (isSessionOrTreeExpired(status)) tainted = true;
+          throw new IOException("SMB close failed (0x" + Integer.toHexString(status) + ")");
+        }
+        if (resp.length < 64 + 60 || (getShortLE(resp, 64) & 0xFFFF) != 60) {
+          throw taint(new IOException("Malformed SMB2 CLOSE response (len=" + resp.length + ")"));
+        }
+      } finally {
+        if (!closed && !tainted && !socket.isClosed()) {
+          try { socket.setSoTimeout(READ_TIMEOUT_MS); } catch (IOException ignored) { tainted = true; }
+        }
+      }
+    } finally {
+      ioLock.unlock();
+    }
+  }
+
+  @Override public void close() {
+    closed = true;
+    if (!tainted && sessionId != 0 && !socket.isClosed() && ioLock.tryLock()) {
+      try {
+        if (!tainted && sessionId != 0 && !socket.isClosed()) {
+          try {
+            socket.setSoTimeout(CLOSE_LOGOFF_TIMEOUT_MS);
+            ByteBuffer body = leBuffer(4);
+            body.putShort((short) 4);
+            body.putShort((short) 0);
+            transceive(CMD_LOGOFF, 0, body.array(), 1);
+          } catch (IOException ignored) { }
+          sessionId = 0;
+        }
+      } finally {
+        ioLock.unlock();
+      }
+    } else {
+      tainted = true;
     }
     try { socket.close(); } catch (IOException ignored) { }
+  }
+
+  private IOException taint(IOException ex) {
+    tainted = true;
+    return ex;
+  }
+
+  private static boolean isSessionOrTreeExpired(int status) {
+    return status == STATUS_USER_SESSION_DELETED
+        || status == STATUS_NETWORK_SESSION_EXPIRED
+        || status == STATUS_NETWORK_NAME_DELETED;
+  }
+
+  private void drainFully(int count) throws IOException {
+    int rem = count;
+    while (rem > 0) {
+      int chunk = Math.min(rem, drainBuf.length);
+      in.readFully(drainBuf, 0, chunk);
+      rem -= chunk;
+    }
   }
 
   private void negotiate() throws IOException {
@@ -320,8 +607,10 @@ public final class Smb2Client implements Closeable {
     for (short d : dialects) body.putShort(d);
     byte[] resp = transceive(CMD_NEGOTIATE, 0, body.array(), 1);
     int status = getIntLE(resp, 8);
-    if (status != STATUS_SUCCESS || resp.length < 64 + 64)
+    if (status != STATUS_SUCCESS)
       throw new IOException("SMB2 negotiate failed (0x" + Integer.toHexString(status) + ")");
+    if (resp.length < 64 + 64 || (getShortLE(resp, 64) & 0xFFFF) != 65)
+      throw taint(new IOException("Malformed SMB2 NEGOTIATE response (len=" + resp.length + ")"));
     int secMode = getShortLE(resp, 64 + 2) & 0xFFFF;
     dialect = getShortLE(resp, 64 + 4) & 0xFFFF;
     maxTransactSize = Math.max(65536, getIntLE(resp, 64 + 32));
@@ -340,13 +629,21 @@ public final class Smb2Client implements Closeable {
     byte[] resp1 = sendSessionSetup(spnego1);
     int status1 = getIntLE(resp1, 8);
     sessionId = getLongLE(resp1, 40);
-    if (status1 == STATUS_SUCCESS) return;
+    if (status1 == STATUS_SUCCESS) {
+      if (resp1.length < 64 + 8 || (getShortLE(resp1, 64) & 0xFFFF) != 9)
+        throw taint(new IOException("Malformed SMB2 SESSION_SETUP response (len=" + resp1.length + ")"));
+      return;
+    }
     if (status1 != STATUS_MORE_PROCESSING_REQUIRED)
       throw new IOException("SMB authentication failed (0x" + Integer.toHexString(status1) + ")");
+    if (resp1.length < 64 + 8 || (getShortLE(resp1, 64) & 0xFFFF) != 9)
+      throw taint(new IOException("Malformed SMB2 SESSION_SETUP challenge (len=" + resp1.length + ")"));
 
     int secOff = getShortLE(resp1, 64 + 4) & 0xFFFF;
     int secLen = getShortLE(resp1, 64 + 6) & 0xFFFF;
-    byte[] secBuf = Arrays.copyOfRange(resp1, secOff, Math.min(resp1.length, secOff + secLen));
+    if (secOff < 64 + 8 || secOff + secLen > resp1.length)
+      throw taint(new IOException("Truncated SMB2 SESSION_SETUP challenge buffer"));
+    byte[] secBuf = Arrays.copyOfRange(resp1, secOff, secOff + secLen);
     byte[] ntlmType2 = extractNtlmMessage(secBuf);
     if (ntlmType2 == null) throw new IOException("SMB server did not provide NTLM challenge");
 
@@ -356,6 +653,8 @@ public final class Smb2Client implements Closeable {
     int status2 = getIntLE(resp2, 8);
     if (status2 != STATUS_SUCCESS)
       throw new IOException("SMB login rejected (0x" + Integer.toHexString(status2) + ")");
+    if (resp2.length < 64 + 8 || (getShortLE(resp2, 64) & 0xFFFF) != 9)
+      throw taint(new IOException("Malformed SMB2 SESSION_SETUP final response (len=" + resp2.length + ")"));
     sessionId = getLongLE(resp2, 40);
     int sessionFlags = getShortLE(resp2, 64 + 2) & 0xFFFF;
     boolean isGuestOrNull = (sessionFlags & 0x0003) != 0 || guest;
@@ -411,8 +710,13 @@ public final class Smb2Client implements Closeable {
     else body.put((byte) 0);
     byte[] resp = transceive(CMD_CREATE, treeId, body.array(), 1);
     int status = getIntLE(resp, 8);
-    if (status != STATUS_SUCCESS || resp.length < 64 + 80)
+    if (status != STATUS_SUCCESS) {
+      if (isSessionOrTreeExpired(status)) tainted = true;
       throw new IOException("Cannot open SMB path '" + smbPath + "' (0x" + Integer.toHexString(status) + ")");
+    }
+    if (resp.length < 64 + 88 || (getShortLE(resp, 64) & 0xFFFF) != 89) {
+      throw taint(new IOException("Malformed SMB2 CREATE response (len=" + resp.length + ")"));
+    }
     long endOfFile = getLongLE(resp, 64 + 48);
     byte[] fileId = Arrays.copyOfRange(resp, 64 + 64, 64 + 80);
     return new CreateResult(fileId, Math.max(0L, endOfFile));
@@ -444,6 +748,7 @@ public final class Smb2Client implements Closeable {
   }
 
   private byte[] transceive(short command, int treeId, byte[] body, int creditCharge) throws IOException {
+    if (closed && command != CMD_LOGOFF) throw new IOException("SMB client closed");
     byte[] packet = new byte[64 + body.length];
     ByteBuffer hdr = ByteBuffer.wrap(packet, 0, 64).order(ByteOrder.LITTLE_ENDIAN);
     hdr.put((byte) 0xFE).put((byte) 'S').put((byte) 'M').put((byte) 'B');
@@ -466,41 +771,49 @@ public final class Smb2Client implements Closeable {
       byte[] sig = computeSignature(dialect, signingKey, packet);
       System.arraycopy(sig, 0, packet, 48, 16);
     }
-    writeNetBios(packet);
-    availableCredits = Math.max(0, availableCredits - Math.max(1, creditCharge));
-    while (true) {
-      byte[] resp = readNetBios();
-      if (resp.length < 64 || resp[0] != (byte) 0xFE || resp[1] != 'S' || resp[2] != 'M' || resp[3] != 'B')
-        throw new IOException("Invalid SMB2 response header");
-      int granted = getShortLE(resp, 14) & 0xFFFF;
-      if (granted > 0) availableCredits = Math.min(512, availableCredits + granted);
-      int status = getIntLE(resp, 8);
-      int flags = getIntLE(resp, 16);
-      if (status == STATUS_PENDING && (flags & 0x00000002) != 0) continue;
-      return resp;
+    try {
+      writeNetBios(packet);
+      availableCredits = Math.max(0, availableCredits - Math.max(1, creditCharge));
+      while (true) {
+        byte[] resp = readNetBios();
+        if (resp.length < 64 || resp[0] != (byte) 0xFE || resp[1] != 'S' || resp[2] != 'M' || resp[3] != 'B')
+          throw taint(new IOException("Invalid SMB2 response header"));
+        int respCmd = getShortLE(resp, 12) & 0xFFFF;
+        long respMsgId = getLongLE(resp, 24);
+        if (respCmd != (command & 0xFFFF) || respMsgId != msgId) {
+          throw taint(new IOException("Mismatched SMB2 response (cmd=" + respCmd
+              + " expected=" + (command & 0xFFFF) + " msgId=" + respMsgId + " expected=" + msgId + ")"));
+        }
+        int granted = getShortLE(resp, 14) & 0xFFFF;
+        if (granted > 0) availableCredits = Math.min(512, availableCredits + granted);
+        int status = getIntLE(resp, 8);
+        int flags = getIntLE(resp, 16);
+        if (status == STATUS_PENDING && (flags & 0x00000002) != 0) continue;
+        return resp;
+      }
+    } catch (IOException ex) {
+      tainted = true;
+      throw ex;
     }
   }
 
   private void writeNetBios(byte[] payload) throws IOException {
     int len = payload.length;
-    byte[] frame = new byte[4];
-    frame[0] = 0;
-    frame[1] = (byte) ((len >>> 16) & 0xFF);
-    frame[2] = (byte) ((len >>> 8) & 0xFF);
-    frame[3] = (byte) (len & 0xFF);
-    out.write(frame);
+    netBiosHdr[0] = 0;
+    netBiosHdr[1] = (byte) ((len >>> 16) & 0xFF);
+    netBiosHdr[2] = (byte) ((len >>> 8) & 0xFF);
+    netBiosHdr[3] = (byte) (len & 0xFF);
+    out.write(netBiosHdr, 0, 4);
     out.write(payload);
     out.flush();
   }
 
   private byte[] readNetBios() throws IOException {
-    int b0 = in.readUnsignedByte();
-    int b1 = in.readUnsignedByte();
-    int b2 = in.readUnsignedByte();
-    int b3 = in.readUnsignedByte();
-    if (b0 != 0) throw new IOException("Unexpected NetBIOS frame type: " + b0);
-    int len = (b1 << 16) | (b2 << 8) | b3;
-    if (len < 64 || len > 16 * 1024 * 1024) throw new IOException("Invalid SMB2 packet length: " + len);
+    in.readFully(netBiosHdr, 0, 4);
+    int b0 = netBiosHdr[0] & 0xFF;
+    if (b0 != 0) throw taint(new IOException("Unexpected NetBIOS frame type: " + b0));
+    int len = ((netBiosHdr[1] & 0xFF) << 16) | ((netBiosHdr[2] & 0xFF) << 8) | (netBiosHdr[3] & 0xFF);
+    if (len < 64 || len > 16 * 1024 * 1024) throw taint(new IOException("Invalid SMB2 packet length: " + len));
     byte[] payload = new byte[len];
     in.readFully(payload);
     return payload;
@@ -930,6 +1243,23 @@ public final class Smb2Client implements Closeable {
 
   private static long getLongLE(byte[] b, int o) {
     return (getIntLE(b, o) & 0xFFFFFFFFL) | (((long) getIntLE(b, o + 4)) << 32);
+  }
+
+  private static void putShortLE(byte[] b, int o, int v) {
+    b[o] = (byte) v;
+    b[o + 1] = (byte) (v >>> 8);
+  }
+
+  private static void putIntLE(byte[] b, int o, int v) {
+    b[o] = (byte) v;
+    b[o + 1] = (byte) (v >>> 8);
+    b[o + 2] = (byte) (v >>> 16);
+    b[o + 3] = (byte) (v >>> 24);
+  }
+
+  private static void putLongLE(byte[] b, int o, long v) {
+    putIntLE(b, o, (int) v);
+    putIntLE(b, o + 4, (int) (v >>> 32));
   }
 
   private static byte[] concat(byte[] a, byte[] b) {

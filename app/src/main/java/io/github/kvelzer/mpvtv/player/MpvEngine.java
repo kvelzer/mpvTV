@@ -49,15 +49,21 @@ public final class MpvEngine implements MediaEngine {
   private volatile io.github.kvelzer.mpvtv.core.BufferPolicy.Plan activeBufferPlan;
   private volatile long loadGeneration;
   private volatile long bufferUpdateGeneration;
+  private volatile long appliedPlanVersion;
   private final Object cacheControlLock = new Object();
-  private java.util.concurrent.ScheduledExecutorService diskMonitor;
-  private volatile double[] cachedSeekableRanges;
-  private volatile long cachedFileBytes;
-  private volatile long cachedFwBytes;
+  private final Object pollLock = new Object();
+  private final Object observedSyncLock = new Object();
+  private final io.github.kvelzer.mpvtv.core.CacheStateTracker cacheTracker =
+      new io.github.kvelzer.mpvtv.core.CacheStateTracker();
+  private final io.github.kvelzer.mpvtv.core.PlaybackEventState<Track, Chapter> eventState =
+      new io.github.kvelzer.mpvtv.core.PlaybackEventState<>();
+  private final double[] observedNumsBuf =
+      new double[io.github.kvelzer.mpvtv.core.ObservedPlaybackState.NUM_COUNT];
+  private final String[] observedStrsBuf =
+      new String[io.github.kvelzer.mpvtv.core.ObservedPlaybackState.STR_COUNT];
+  private long observedSeq;
   private boolean inspectionDescriptor, inspectionSubrange;
   private volatile PlaybackGate playbackGate;
-  private List<Track> trackMetadata;
-  private List<Chapter> chapterMetadata;
   public static final class Chapter {
     public final String title;
     public final long startMs, endMs;
@@ -67,8 +73,6 @@ public final class MpvEngine implements MediaEngine {
   }
   private int appliedDeinterlacer;
   private boolean initialized;
-  private volatile boolean ready;
-  private String status = "Opening";
   private final String decodeMode;
   public MpvEngine(Context context, String mode) {
     if (!AVAILABLE)
@@ -244,6 +248,8 @@ public final class MpvEngine implements MediaEngine {
   private native void nativeSubtitleSurface(Surface surface);
   private native void nativeSubtitleVideoRect(int left, int top, int right, int bottom, int rootW, int rootH);
   private native long nativeGetCacheForwardBytes(long handle);
+  private native long nativeSyncObserved(long handle, long lastSeq, double[] outNums, String[] outStrings);
+  private native double[] nativeReadCacheState(long handle);
   private native String nativePoll(long handle);
   private native void nativeDestroy(long handle);
   private static int oCloexec() {
@@ -291,10 +297,53 @@ public final class MpvEngine implements MediaEngine {
     if (android.os.Build.VERSION.SDK_INT < 23) return "";
     return Api23Audio.supportedSpdifCodecs(context);
   }
+  private static boolean isObservedWriteKey(String name) {
+    return "pause".equals(name) || "aid".equals(name) || "vid".equals(name)
+        || "sid".equals(name) || "secondary-sid".equals(name)
+        || "sub-text".equals(name) || "secondary-sub-text".equals(name);
+  }
+  private void syncObserved() {
+    synchronized (observedSyncLock) {
+      if (eventState.isReleased()) return;
+      long epochBefore = eventState.epoch();
+      long newSeq;
+      lifetime.readLock().lock();
+      try {
+        if (handle == 0) return;
+        newSeq = nativeSyncObserved(handle, observedSeq, observedNumsBuf, observedStrsBuf);
+      } finally {
+        lifetime.readLock().unlock();
+      }
+      if (newSeq != observedSeq) {
+        io.github.kvelzer.mpvtv.core.ObservedPlaybackState next =
+            io.github.kvelzer.mpvtv.core.ObservedPlaybackState.fromBuffers(observedNumsBuf, observedStrsBuf);
+        if (eventState.publishObserved(epochBefore, next)) {
+          observedSeq = newSeq;
+        }
+      }
+    }
+  }
+  /** Drain bounded stale events from libmpv after stop() while caller holds pollLock. */
+  private void drainStaleEventsLocked() {
+    if (!initialized) return;
+    lifetime.readLock().lock();
+    try {
+      if (handle == 0) return;
+      for (int i = 0; i < 16; i++) {
+        if (nativePoll(handle) == null) break;
+      }
+    } finally {
+      lifetime.readLock().unlock();
+    }
+  }
   private synchronized void set(String name, String value) {
     if (handle != 0) {
-      if (nativeSet(handle, name, value) >= 0 && appliedSubtitleOptions.containsKey(name))
-        appliedSubtitleOptions.put(name, value);
+      if (nativeSet(handle, name, value) >= 0) {
+        if (appliedSubtitleOptions.containsKey(name))
+          appliedSubtitleOptions.put(name, value);
+        if (cacheProperties && isObservedWriteKey(name))
+          syncObserved();
+      }
     }
   }
   private synchronized boolean setChecked(String name, String value) {
@@ -302,6 +351,8 @@ public final class MpvEngine implements MediaEngine {
     if (nativeSet(handle, name, value) >= 0) {
       if (appliedSubtitleOptions.containsKey(name))
         appliedSubtitleOptions.put(name, value);
+      if (cacheProperties && isObservedWriteKey(name))
+        syncObserved();
       return true;
     }
     return false;
@@ -413,8 +464,10 @@ public final class MpvEngine implements MediaEngine {
     }
     return false;
   }
-  private synchronized String cached(String name) {
-    return handle == 0 ? null : nativeGetCached(handle, name);
+  private String cached(String name) {
+    lifetime.readLock().lock();
+    try { return handle == 0 ? null : nativeGetCached(handle, name); }
+    finally { lifetime.readLock().unlock(); }
   }
   private String displayProperty(String name) { return cacheProperties ? cached(name) : get(name); }
   public void setOption(String name, String value) {
@@ -430,7 +483,7 @@ public final class MpvEngine implements MediaEngine {
     return false;
   }
   public boolean canDeinterlace() {
-    if (!ready || !"SW".equals(decodeMode)) return false;
+    if (!eventState.isReady() || !"SW".equals(decodeMode)) return false;
     for (Track track : tracks()) if ("video".equals(track.type)) return true;
     return false;
   }
@@ -527,7 +580,8 @@ public final class MpvEngine implements MediaEngine {
     return result.toString();
   }
   public String currentSubtitleText() {
-    String primary = displayProperty("sub-text"), secondary = displayProperty("secondary-sub-text");
+    if (cacheProperties) return eventState.observed().currentSubtitleText();
+    String primary = get("sub-text"), secondary = get("secondary-sub-text");
     if (primary == null)
       primary = "";
     return secondary == null || secondary.isEmpty() ? primary
@@ -543,7 +597,7 @@ public final class MpvEngine implements MediaEngine {
     if (handle != 0) {
       int result = nativeCommand(handle, args);
       if (result < 0)
-        status = "Playback command failed (" + result + ")";
+        eventState.setStatus("Playback command failed (" + result + ")");
       return result;
     }
     return -1;
@@ -644,33 +698,28 @@ public final class MpvEngine implements MediaEngine {
   }
   private void startDiskMonitor() {
     synchronized (cacheControlLock) {
-      if (diskMonitor != null || !diskCacheActive || diskCacheCapped || handle == 0) return;
-      java.util.concurrent.ScheduledExecutorService exec =
-          java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
-            Thread t = new Thread(r, "mpvtv-disk-cache-guard");
-            t.setDaemon(true);
-            return t;
-          });
-      diskMonitor = exec;
-      exec.scheduleWithFixedDelay(() -> {
-        try {
-          if (handle == 0 || !diskCacheActive || diskCacheCapped) {
-            stopDiskMonitor();
-            return;
+      if (!diskCacheActive || diskCacheCapped || handle == 0) return;
+      final long monitorLoadGen = loadGeneration;
+      final long monitorPlanVer = appliedPlanVersion;
+      cacheTracker.startPeriodic(4000L, new io.github.kvelzer.mpvtv.core.CacheStateTracker.PeriodicCallback() {
+        @Override public boolean onTick() {
+          synchronized (cacheControlLock) {
+            if (handle == 0 || !diskCacheActive || diskCacheCapped
+                || monitorLoadGen != loadGeneration || monitorPlanVer != appliedPlanVersion) {
+              return false;
+            }
           }
           if (isReady()) refreshCacheState();
-        } catch (Throwable ignored) {
+          synchronized (cacheControlLock) {
+            return handle != 0 && diskCacheActive && !diskCacheCapped
+                && monitorLoadGen == loadGeneration && monitorPlanVer == appliedPlanVersion;
+          }
         }
-      }, 4, 4, java.util.concurrent.TimeUnit.SECONDS);
+      });
     }
   }
   private void stopDiskMonitor() {
-    java.util.concurrent.ScheduledExecutorService exec;
-    synchronized (cacheControlLock) {
-      exec = diskMonitor;
-      diskMonitor = null;
-    }
-    if (exec != null) exec.shutdownNow();
+    cacheTracker.stopPeriodic();
   }
   /**
    * Apply a temporary per-stream network buffer size live without reloading the stream or
@@ -692,7 +741,7 @@ public final class MpvEngine implements MediaEngine {
     int backPct = configuredBackBufferPercent(context);
     ResourceProbe probe = probeResources();
     boolean is64 = io.github.kvelzer.mpvtv.core.BufferPolicy.is64BitProcess();
-    long existingFileBytes = Math.max(0L, cachedFileBytes);
+    long existingFileBytes = Math.max(0L, cacheTracker.snapshot().fileBytes);
     io.github.kvelzer.mpvtv.core.BufferPolicy.Plan plan = io.github.kvelzer.mpvtv.core.BufferPolicy.forNetwork(
         effectiveReq, backPct, is64, probe.lowRam, probe.totalRamMb, probe.availRamMb, probe.usableDiskMb());
     long liveDiskLimitBytes = 0L;
@@ -717,64 +766,72 @@ public final class MpvEngine implements MediaEngine {
     }
     java.io.File cacheDir = new java.io.File(context.getCacheDir(), "mpv-cache");
     if (wantDisk) cacheDir.mkdirs();
-    synchronized (cacheControlLock) {
-      if (expectedLoadGen != loadGeneration || myGen != bufferUpdateGeneration
-          || handle == 0 || !isNetworkSession || disableCache) {
-        return new BufferApplyResult(false, true, false, activeBufferSummary());
-      }
-      boolean wasDisk = diskCacheActive;
-      boolean ok = true;
-      if (wantDisk) {
-        boolean alreadyAtCap = existingFileBytes >= liveDiskLimitBytes;
-        ok &= setChecked("demuxer-cache-dir", cacheDir.getAbsolutePath());
-        ok &= setChecked("demuxer-max-bytes", plan.forwardMb + "MiB");
-        ok &= setChecked("demuxer-max-back-bytes", plan.backMb + "MiB");
-        if (alreadyAtCap) {
-          ok &= setChecked("cache-on-disk", "no");
-          ok &= setChecked("cache-secs", "120");
-          ok &= setChecked("demuxer-readahead-secs", "120");
+    // Enforce strict lock order: MpvEngine.this -> cacheControlLock (matching open/stopPlayback/release).
+    synchronized (this) {
+      synchronized (cacheControlLock) {
+        if (expectedLoadGen != loadGeneration || myGen != bufferUpdateGeneration
+            || handle == 0 || !isNetworkSession || disableCache) {
+          return new BufferApplyResult(false, true, false, activeBufferSummary());
+        }
+        boolean wasDisk = diskCacheActive;
+        long currentFileBytes = Math.max(existingFileBytes, cacheTracker.snapshot().fileBytes);
+        boolean ok = true;
+        if (wantDisk) {
+          boolean alreadyAtCap = currentFileBytes >= liveDiskLimitBytes;
+          ok &= setChecked("demuxer-cache-dir", cacheDir.getAbsolutePath());
+          ok &= setChecked("demuxer-max-bytes", plan.forwardMb + "MiB");
+          ok &= setChecked("demuxer-max-back-bytes", plan.backMb + "MiB");
+          if (alreadyAtCap) {
+            ok &= setChecked("cache-on-disk", "no");
+            ok &= setChecked("cache-secs", "120");
+            ok &= setChecked("demuxer-readahead-secs", "120");
+          } else {
+            ok &= setChecked("cache-secs", Integer.toString(plan.readaheadSecs));
+            ok &= setChecked("demuxer-readahead-secs", Integer.toString(plan.readaheadSecs));
+            ok &= setChecked("cache-on-disk", "yes");
+          }
+          if (ok) {
+            diskCacheActive = true;
+            diskCacheLimitBytes = liveDiskLimitBytes;
+            diskCacheCapped = alreadyAtCap;
+            appliedPlanVersion++;
+            cacheTracker.updatePlanVersion(appliedPlanVersion, true, alreadyAtCap);
+            if (alreadyAtCap) stopDiskMonitor();
+            else startDiskMonitor();
+          }
         } else {
+          // Switching to RAM mode (or resizing RAM): stop new disk writes and ALWAYS restore
+          // RAM readahead durations so a prior capped disk session is not stuck at 120s.
+          ok &= setChecked("cache-on-disk", "no");
+          ok &= setChecked("demuxer-max-bytes", plan.forwardMb + "MiB");
+          ok &= setChecked("demuxer-max-back-bytes", plan.backMb + "MiB");
           ok &= setChecked("cache-secs", Integer.toString(plan.readaheadSecs));
           ok &= setChecked("demuxer-readahead-secs", Integer.toString(plan.readaheadSecs));
-          ok &= setChecked("cache-on-disk", "yes");
+          if (ok) {
+            diskCacheActive = false;
+            diskCacheCapped = false;
+            diskCacheLimitBytes = 0L;
+            appliedPlanVersion++;
+            cacheTracker.updatePlanVersion(appliedPlanVersion, false, false);
+            stopDiskMonitor();
+          }
         }
-        if (ok) {
-          diskCacheActive = true;
-          diskCacheLimitBytes = liveDiskLimitBytes;
-          diskCacheCapped = alreadyAtCap;
-          if (alreadyAtCap) stopDiskMonitor();
-          else startDiskMonitor();
+        if (!ok) {
+          return new BufferApplyResult(false, false, false, activeBufferSummary());
         }
-      } else {
-        // Switching to RAM mode (or resizing RAM): stop new disk writes and ALWAYS restore
-        // RAM readahead durations so a prior capped disk session is not stuck at 120s.
-        ok &= setChecked("cache-on-disk", "no");
-        ok &= setChecked("demuxer-max-bytes", plan.forwardMb + "MiB");
-        ok &= setChecked("demuxer-max-back-bytes", plan.backMb + "MiB");
-        ok &= setChecked("cache-secs", Integer.toString(plan.readaheadSecs));
-        ok &= setChecked("demuxer-readahead-secs", Integer.toString(plan.readaheadSecs));
-        if (ok) {
-          diskCacheActive = false;
-          diskCacheCapped = false;
-          diskCacheLimitBytes = 0L;
-          stopDiskMonitor();
-        }
+        temporaryNetworkBufferMb = isReset ? 0 : effectiveReq;
+        activeRequestedBufferMb = effectiveReq;
+        activeBackBufferPercent = backPct;
+        activeBufferPlan = plan;
+        String summary = activeBufferSummary();
+        io.github.kvelzer.mpvtv.core.DiagnosticLog.event(context, "MpvEngine",
+            "cache_policy_temp req=" + effectiveReq + "MB reset=" + isReset
+                + " backPct=" + backPct + "% disk=" + diskCacheActive
+                + " diskLimit=" + (diskCacheLimitBytes / (1024L * 1024L))
+                + "MB capped=" + diskCacheCapped + " ramFw=" + plan.forwardMb
+                + "MB ramBack=" + plan.backMb + "MB");
+        return new BufferApplyResult(true, false, wasDisk && !wantDisk && currentFileBytes > 0L, summary);
       }
-      if (!ok) {
-        return new BufferApplyResult(false, false, false, activeBufferSummary());
-      }
-      temporaryNetworkBufferMb = isReset ? 0 : effectiveReq;
-      activeRequestedBufferMb = effectiveReq;
-      activeBackBufferPercent = backPct;
-      activeBufferPlan = plan;
-      String summary = activeBufferSummary();
-      io.github.kvelzer.mpvtv.core.DiagnosticLog.event(context, "MpvEngine",
-          "cache_policy_temp req=" + effectiveReq + "MB reset=" + isReset
-              + " backPct=" + backPct + "% disk=" + diskCacheActive
-              + " diskLimit=" + (diskCacheLimitBytes / (1024L * 1024L))
-              + "MB capped=" + diskCacheCapped + " ramFw=" + plan.forwardMb
-              + "MB ramBack=" + plan.backMb + "MB");
-      return new BufferApplyResult(true, false, wasDisk && !wantDisk && existingFileBytes > 0L, summary);
     }
   }
   private long directLong(String name) {
@@ -943,10 +1000,11 @@ public final class MpvEngine implements MediaEngine {
           + first + " mode=" + mode + " has_surface=" + (surface != null));
       return;
     }
-    status = "Surface attachment failed (" + retry + ")";
+    String failure = "Surface attachment failed (" + retry + ")";
+    eventState.setStatus(failure);
     android.util.Log.e("mpvTV", "event=surface_attach attempt=2 status=failed error=" + retry
         + " first_error=" + first + " mode=" + mode + " has_surface=" + (surface != null));
-    throw new IllegalStateException(status);
+    throw new IllegalStateException(failure);
   }
   private String input(Uri uri) throws Exception {
     inspectionSubrange=false;
@@ -1031,12 +1089,17 @@ public final class MpvEngine implements MediaEngine {
       }
     }
     command("stop");
-    ready = false;
     stopDiskMonitor();
+    synchronized (pollLock) {
+      eventState.beginTransition("Opening");
+      drainStaleEventsLocked();
+    }
     synchronized (cacheControlLock) {
       loadGeneration++;
       bufferUpdateGeneration++;
+      appliedPlanVersion++;
       isNetworkSession = isNet;
+      cacheTracker.reset(loadGeneration, appliedPlanVersion);
     }
     String origin = headers.isEmpty() ? "" : io.github.kvelzer.mpvtv.core.NetworkRequest.httpOrigin(uri.toString());
     set("access-references", isHttp ? "yes" : "no");
@@ -1054,8 +1117,6 @@ public final class MpvEngine implements MediaEngine {
     String lavfOpts = io.github.kvelzer.mpvtv.core.NetworkRequest.streamOptions(isHttp, origin);
     if (nativeSet(handle, "stream-lavf-o", lavfOpts) < 0)
       throw new java.io.IOException("Cannot scope HTTP headers");
-    trackMetadata = null;
-    chapterMetadata = null;
     for (ParcelFileDescriptor fd : descriptors) try {
         fd.close();
       } catch (Exception ignored) {
@@ -1079,9 +1140,10 @@ public final class MpvEngine implements MediaEngine {
     } else {
       set("audio-channels", "auto-safe");
     }
-    if (command("loadfile", input(uri), "replace") < 0)
-      throw new java.io.IOException(status);
-    status = "Opening";
+    if (command("loadfile", input(uri), "replace") < 0) {
+      stopDiskMonitor();
+      throw new java.io.IOException(eventState.status());
+    }
   }
   private void applyDemuxerCachePolicy(boolean isNet) {
     boolean is64 = io.github.kvelzer.mpvtv.core.BufferPolicy.is64BitProcess();
@@ -1091,6 +1153,8 @@ public final class MpvEngine implements MediaEngine {
         diskCacheCapped = false;
         diskCacheLimitBytes = 0L;
         activeBufferPlan = null;
+        appliedPlanVersion++;
+        cacheTracker.reset(loadGeneration, appliedPlanVersion);
         stopDiskMonitor();
       }
       set("cache", "auto");
@@ -1117,9 +1181,8 @@ public final class MpvEngine implements MediaEngine {
       activeRequestedBufferMb = bufferMb;
       activeBackBufferPercent = backPct;
       activeBufferPlan = plan;
-      cachedSeekableRanges = null;
-      cachedFileBytes = 0L;
-      cachedFwBytes = 0L;
+      appliedPlanVersion++;
+      cacheTracker.reset(loadGeneration, appliedPlanVersion);
     }
     set("cache", "yes");
     set("demuxer-seekable-cache", "yes");
@@ -1150,15 +1213,21 @@ public final class MpvEngine implements MediaEngine {
   /** Flush and stop active decoders before detaching a MediaCodec surface or destroying the engine. */
   public synchronized void stopPlayback() {
     stopDiskMonitor();
-    synchronized (cacheControlLock) {
-      loadGeneration++;
-      bufferUpdateGeneration++;
-    }
+    eventState.beginTransition(null);
     if (handle != 0 && initialized) {
       set("mute", "yes");
       set("pause", "yes");
       command("stop");
-      ready = false;
+    }
+    synchronized (pollLock) {
+      eventState.beginTransition(null);
+      drainStaleEventsLocked();
+    }
+    synchronized (cacheControlLock) {
+      loadGeneration++;
+      bufferUpdateGeneration++;
+      appliedPlanVersion++;
+      cacheTracker.reset(loadGeneration, appliedPlanVersion);
     }
   }
   @Override
@@ -1175,114 +1244,161 @@ public final class MpvEngine implements MediaEngine {
   }
   @Override
   public boolean isPlaying() {
-    return isReady() && "no".equals(displayProperty("pause"));
+    if (!isReady()) return false;
+    return cacheProperties ? eventState.observed().isPauseNo() : "no".equals(get("pause"));
   }
   @Override
   public boolean isReady() {
-    return ready && handle != 0;
+    return eventState.isReady() && handle != 0;
   }
-  @Override public boolean isBuffering() { return isReady() && "yes".equals(displayProperty("paused-for-cache")); }
-  @Override public int bufferPercentage() { return Math.max(0, Math.min(100, (int) number("cache-buffering-state"))); }
-  @Override public long bufferedPosition() {
-    double dur = number("demuxer-cache-duration");
+  @Override
+  public boolean isBuffering() {
+    if (!isReady()) return false;
+    return cacheProperties ? eventState.observed().isBufferingYes() : "yes".equals(get("paused-for-cache"));
+  }
+  @Override
+  public int bufferPercentage() {
+    if (cacheProperties) return eventState.observed().bufferPercentage();
+    return Math.max(0, Math.min(100, (int) directNumber("cache-buffering-state")));
+  }
+  @Override
+  public long bufferedPosition() {
+    if (cacheProperties) return eventState.observed().bufferedPositionMs();
+    double dur = directNumber("demuxer-cache-duration");
     if (dur > 0 && !Double.isInfinite(dur) && !Double.isNaN(dur))
       return position() + Math.round(dur * 1000.0);
-    double seconds = number("demuxer-cache-time");
+    double seconds = directNumber("demuxer-cache-time");
     return seconds >= 0 && !Double.isInfinite(seconds) ? (long) (seconds * 1000) : 0;
   }
   /** Forward buffered duration in milliseconds (safe even on non-zero-PTS HLS/MPEG-TS streams). */
   public long cacheDurationMs() {
     if (!isReady()) return 0;
-    double dur = number("demuxer-cache-duration");
+    if (cacheProperties) return eventState.observed().cacheDurationMs();
+    double dur = directNumber("demuxer-cache-duration");
     if (dur > 0 && !Double.isInfinite(dur) && !Double.isNaN(dur))
       return Math.round(dur * 1000.0);
     long buffered = bufferedPosition();
     long pos = position();
     return Math.max(0L, buffered - pos);
   }
-  /** Current network cache download speed in bytes/sec (0 when unavailable). */
+  /** Current network cache download speed in bytes/sec (0 when unavailable or idle). */
   public long cacheSpeedBytesPerSec() {
     if (!isReady()) return 0;
-    double speed = number("cache-speed");
-    if (speed <= 0 || Double.isInfinite(speed) || Double.isNaN(speed))
-      speed = directNumber("cache-speed");
+    if (cacheProperties) return eventState.observed().cacheSpeedBytesPerSec();
+    double speed = directNumber("cache-speed");
     return speed > 0 && !Double.isInfinite(speed) && !Double.isNaN(speed) ? Math.round(speed) : 0;
   }
+  /** Non-blocking lock-free snapshot of the most recent demuxer-cache-state sample. */
+  public io.github.kvelzer.mpvtv.core.CacheStateTracker.Snapshot cacheSnapshot() {
+    return cacheTracker.snapshot();
+  }
   /**
-   * Read mpv's demuxer-cache-state JSON once to obtain accurate RAM forward bytes,
-   * disk cache file bytes, and seekable buffered ranges, while enforcing any
-   * configured disk-cache ceiling.
+   * Request a coalesced single-flight background refresh of demuxer-cache-state and disk limits.
+   * Safe to call from the Android UI thread: never blocks on libmpv IPC or storage statvfs().
+   */
+  public void requestCacheStateRefreshAsync(long minIntervalMs) {
+    if (!isReady() || handle == 0) return;
+    cacheTracker.requestRefreshAsync(android.os.SystemClock.uptimeMillis(), minIntervalMs,
+        new Runnable() {
+          @Override public void run() {
+            if (isReady() && handle != 0) refreshCacheState();
+          }
+        });
+  }
+  /**
+   * Read mpv's demuxer-cache-state directly via MPV_FORMAT_NODE (zero JSON serialization)
+   * to obtain accurate RAM forward bytes, disk cache file bytes, and seekable buffered ranges,
+   * while enforcing any configured disk-cache ceiling against a coherent plan version.
+   * Call on a background thread (UI ticks use requestCacheStateRefreshAsync + cacheSnapshot).
    */
   public long refreshCacheState() {
     if (!isReady() || handle == 0) return 0L;
-    long genBefore = loadGeneration;
-    long fw = -1L;
-    long fileBytes = -1L;
-    boolean parsedOk = false;
-    double[] parsedRanges = null;
-    String json = get("demuxer-cache-state");
-    if (json != null && !json.isEmpty()) {
-      try {
-        org.json.JSONObject obj = new org.json.JSONObject(json);
-        fw = Math.max(0L, obj.optLong("fw-bytes", 0L));
-        fileBytes = Math.max(0L, obj.optLong("file-cache-bytes", 0L));
-        org.json.JSONArray ranges = obj.optJSONArray("seekable-ranges");
-        if (ranges != null && ranges.length() > 0) {
-          double[] parsed = new double[ranges.length() * 2];
-          int count = 0;
-          for (int i = 0; i < ranges.length(); i++) {
-            org.json.JSONObject r = ranges.optJSONObject(i);
-            if (r == null) continue;
-            double s = r.optDouble("start", Double.NaN);
-            double e = r.optDouble("end", Double.NaN);
-            if (!Double.isNaN(s) && !Double.isNaN(e) && e >= s) {
-              parsed[count++] = s;
-              parsed[count++] = e;
-            }
-          }
-          parsedRanges = count == parsed.length ? parsed : java.util.Arrays.copyOf(parsed, count);
-        }
-        parsedOk = true;
-      } catch (Exception ignored) {
-      }
+    final io.github.kvelzer.mpvtv.core.CacheStateTracker.SampleToken token;
+    final boolean diskActiveBefore;
+    final boolean diskCappedBefore;
+    final long limitBytesBefore;
+    synchronized (cacheControlLock) {
+      if (!isReady() || handle == 0) return 0L;
+      token = cacheTracker.beginSample();
+      if (token == null) return 0L;
+      diskActiveBefore = diskCacheActive;
+      diskCappedBefore = diskCacheCapped;
+      limitBytesBefore = diskCacheLimitBytes;
     }
-    if (genBefore != loadGeneration) return 0L;
-    if (!parsedOk) {
-      // Preserve last valid telemetry if JSON was temporarily malformed; fallback to native forward bytes.
+    double[] raw;
+    lifetime.readLock().lock();
+    try {
+      raw = handle == 0 ? null : nativeReadCacheState(handle);
+    } finally {
+      lifetime.readLock().unlock();
+    }
+    if (!cacheTracker.isTokenCurrent(token)) return cacheTracker.snapshot().displayBytes();
+    io.github.kvelzer.mpvtv.core.CacheStateTracker.ParsedNativeState parsed =
+        io.github.kvelzer.mpvtv.core.CacheStateTracker.parseNativeState(raw);
+    long fw;
+    long fileBytes;
+    double[] ranges = null;
+    if (parsed != null) {
+      fw = parsed.fwBytes;
+      fileBytes = parsed.fileBytes;
+      ranges = parsed.seekableRanges;
+    } else {
+      // Preserve last valid telemetry if native read failed temporarily; fallback to native forward bytes.
       lifetime.readLock().lock();
       try {
-        fw = handle == 0 ? cachedFwBytes : Math.max(0L, nativeGetCacheForwardBytes(handle));
+        fw = handle == 0 ? cacheTracker.snapshot().fwBytes : Math.max(0L, nativeGetCacheForwardBytes(handle));
       } finally {
         lifetime.readLock().unlock();
       }
-      fileBytes = cachedFileBytes;
-    } else {
-      cachedSeekableRanges = parsedRanges;
+      fileBytes = cacheTracker.snapshot().fileBytes;
     }
-    cachedFwBytes = Math.max(0L, fw);
-    cachedFileBytes = Math.max(0L, fileBytes);
-    synchronized (cacheControlLock) {
-      if (genBefore == loadGeneration && diskCacheActive && diskCacheLimitBytes > 0L && !diskCacheCapped) {
-        long usableBytes = context.getCacheDir().getUsableSpace();
-        long reserveBytes = io.github.kvelzer.mpvtv.core.BufferPolicy.DISK_CACHE_RESERVE_MB * 1024L * 1024L;
-        boolean hitLimit = cachedFileBytes >= diskCacheLimitBytes;
-        boolean lowStorage = usableBytes > 0L && usableBytes < reserveBytes;
-        if (hitLimit || lowStorage) {
-          diskCacheCapped = true;
-          set("cache-on-disk", "no");
-          set("cache-secs", "120");
-          set("demuxer-readahead-secs", "120");
-          stopDiskMonitor();
-          io.github.kvelzer.mpvtv.core.DiagnosticLog.event(context, "MpvEngine",
-              "disk_cache_limit_reached bytes=" + cachedFileBytes + " limit=" + diskCacheLimitBytes
-                  + " lowStorage=" + lowStorage + " usableMB=" + (usableBytes / (1024L * 1024L)));
+    if (!cacheTracker.isTokenCurrent(token)) return cacheTracker.snapshot().displayBytes();
+
+    if (diskActiveBefore && !diskCappedBefore && limitBytesBefore > 0L) {
+      // Run statvfs() completely outside all locks.
+      long usableBytes = context.getCacheDir().getUsableSpace();
+      if (io.github.kvelzer.mpvtv.core.CacheStateTracker.shouldCapDiskCache(
+          diskActiveBefore, diskCappedBefore, limitBytesBefore, fileBytes, usableBytes)) {
+        // Strict lock order: MpvEngine.this -> cacheControlLock. Revalidate coherent planVersion
+        // and current diskCacheLimitBytes before acting so a live resize can never be capped
+        // by a stale limit read before statvfs().
+        synchronized (this) {
+          synchronized (cacheControlLock) {
+            if (handle != 0
+                && cacheTracker.isTokenCurrent(token)
+                && token.loadGeneration == loadGeneration
+                && token.planVersion == appliedPlanVersion
+                && diskCacheActive && !diskCacheCapped && diskCacheLimitBytes > 0L
+                && io.github.kvelzer.mpvtv.core.CacheStateTracker.shouldCapDiskCache(
+                    true, false, diskCacheLimitBytes, fileBytes, usableBytes)) {
+              diskCacheCapped = true;
+              set("cache-on-disk", "no");
+              set("cache-secs", "120");
+              set("demuxer-readahead-secs", "120");
+              stopDiskMonitor();
+              appliedPlanVersion++;
+              io.github.kvelzer.mpvtv.core.CacheStateTracker.Snapshot cappedSnap =
+                  cacheTracker.publishWithPlanTransition(
+                      token, appliedPlanVersion, parsed != null, fw, fileBytes, ranges,
+                      true, true, android.os.SystemClock.uptimeMillis());
+              io.github.kvelzer.mpvtv.core.DiagnosticLog.event(context, "MpvEngine",
+                  "disk_cache_limit_reached bytes=" + fileBytes + " limit=" + diskCacheLimitBytes
+                      + " usableMB=" + (usableBytes / (1024L * 1024L)));
+              return cappedSnap.displayBytes();
+            }
+          }
         }
+        // Plan changed (e.g., live resize or reset) or already capped while statvfs ran;
+        // do not publish stale uncapped state under the superseded token.
+        if (!cacheTracker.isTokenCurrent(token)) return cacheTracker.snapshot().displayBytes();
       }
     }
-    if (diskCacheActive && cachedFileBytes > 0L) {
-      return diskCacheCapped ? (cachedFileBytes + cachedFwBytes) : cachedFileBytes;
+    // A Properties refresh can finish while the disk monitor probes free space.
+    // Serialize publication with the final token check and native cap changes above.
+    synchronized (cacheControlLock) {
+      return cacheTracker.publish(token, parsed != null, fw, fileBytes, ranges,
+          diskActiveBefore, diskCappedBefore, android.os.SystemClock.uptimeMillis()).displayBytes();
     }
-    return cachedFwBytes;
   }
   public long enforceDiskCacheLimit() {
     return refreshCacheState();
@@ -1291,23 +1407,12 @@ public final class MpvEngine implements MediaEngine {
     return diskCacheActive;
   }
   public boolean hasDiskCacheBytes() {
-    return diskCacheActive && cachedFileBytes > 0L;
+    return cacheTracker.snapshot().hasDiskBytes();
   }
   /** True when targetMs falls inside a locally cached seekable range (no network round-trip). */
   public boolean isPositionBuffered(long targetMs) {
     if (!isReady() || targetMs < 0L) return false;
-    double targetSec = targetMs / 1000.0;
-    double[] ranges = cachedSeekableRanges;
-    if (ranges != null && ranges.length >= 2) {
-      for (int i = 0; i + 1 < ranges.length; i += 2) {
-        if (targetSec >= ranges[i] - 0.5 && targetSec <= ranges[i + 1] + 0.5)
-          return true;
-      }
-      return false;
-    }
-    long pos = position();
-    long buffered = bufferedPosition();
-    return buffered > pos && targetMs >= pos - 500L && targetMs <= buffered + 500L;
+    return cacheTracker.snapshot().isPositionBuffered(targetMs, position(), bufferedPosition());
   }
   /** Forward buffered bytes currently held in mpv's demuxer cache (or disk cache file). */
   public long cacheForwardBytes() {
@@ -1333,19 +1438,19 @@ public final class MpvEngine implements MediaEngine {
   }
   @Override
   public long position() {
-    return Math.round(number("time-pos") * 1000);
+    return cacheProperties ? eventState.observed().positionMs() : Math.round(directNumber("time-pos") * 1000);
   }
   @Override
   public long duration() {
-    return Math.round(number("duration") * 1000);
+    return cacheProperties ? eventState.observed().durationMs() : Math.round(directNumber("duration") * 1000);
   }
   @Override
   public int width() {
-    return (int) number("dwidth");
+    return cacheProperties ? eventState.observed().width() : (int) directNumber("dwidth");
   }
   @Override
   public int height() {
-    return (int) number("dheight");
+    return cacheProperties ? eventState.observed().height() : (int) directNumber("dheight");
   }
   @Override
   public void setSpeed(double value) {
@@ -1434,7 +1539,7 @@ public final class MpvEngine implements MediaEngine {
         catch (Exception ex) { throw new java.io.IOException("Subtitle track metadata unavailable", ex); }
         externalSubtitles.put(uri.toString(), id);
         subtitleNames.put(id, title == null ? "Subtitle" : title);
-        trackMetadata = null;
+        eventState.invalidateTracks();
       }
     }
   }
@@ -1554,16 +1659,22 @@ public final class MpvEngine implements MediaEngine {
   public synchronized void addAudio(Uri uri) throws Exception {
     if (command("audio-add", input(uri), "select") < 0)
       throw new java.io.IOException("External audio could not be loaded");
-    trackMetadata = null;
+    eventState.invalidateTracks();
   }
   @Override
   public synchronized List<Track> tracks() {
     if (!cacheProperties) return readTracks();
-    if (trackMetadata == null) trackMetadata = readTracks();
+    List<Track> base = eventState.tracksIfValid();
+    if (base == null) {
+      long ver = eventState.trackVersion();
+      base = readTracks();
+      eventState.cacheTracks(ver, base);
+    }
+    io.github.kvelzer.mpvtv.core.ObservedPlaybackState snap = eventState.observed();
     List<Track> result = new ArrayList<>();
-    for (Track track : trackMetadata) {
-      String key = "sub".equals(track.type) ? "sid" : "audio".equals(track.type) ? "aid" : "vid";
-      String selected = cached(key), secondary = "sub".equals(track.type) ? cached("secondary-sid") : null;
+    for (Track track : base) {
+      String selected = snap.selectedTrackId(track.type);
+      String secondary = "sub".equals(track.type) ? snap.secondarySid : null;
       boolean active = selected == null ? track.selected : Integer.toString(track.id).equals(selected)
           || Integer.toString(track.id).equals(secondary);
       String name = "sub".equals(track.type) && subtitleNames.containsKey(track.id)
@@ -1595,7 +1706,9 @@ public final class MpvEngine implements MediaEngine {
   /** MPV exposes chapter markers in seconds; intervals end at the next marker. */
   public synchronized List<Chapter> chapters() {
     if (!isReady()) return Collections.emptyList();
-    if (chapterMetadata != null) return chapterMetadata;
+    List<Chapter> cached = eventState.chaptersIfValid();
+    if (cached != null) return cached;
+    long ver = eventState.chapterVersion();
     List<Chapter> markers = new ArrayList<>();
     int count;
     try { count = Math.min(1024, Math.max(0, Integer.parseInt(get("chapter-list/count")))); }
@@ -1619,8 +1732,9 @@ public final class MpvEngine implements MediaEngine {
       long end = i + 1 < markers.size() ? markers.get(i + 1).startMs : duration;
       intervals.add(new Chapter(marker.title, marker.startMs, Math.max(marker.startMs, end)));
     }
-    chapterMetadata = Collections.unmodifiableList(intervals);
-    return chapterMetadata;
+    List<Chapter> result = Collections.unmodifiableList(intervals);
+    eventState.cacheChapters(ver, result);
+    return result;
   }
   @Override
   public void selectTrack(String type, int id) {
@@ -1631,34 +1745,36 @@ public final class MpvEngine implements MediaEngine {
   }
   @Override
   public String status() {
-    return status;
+    return eventState.status();
   }
   @Override
-  public synchronized String pollEvent() {
-    String event = handle == 0 ? null : nativePoll(handle);
-    if (event != null) {
-      if ("track-list-changed".equals(event)) {
-        trackMetadata = null;
-      } else if (event.startsWith("error:")) {
-        ready = false;
-        status = event.substring(6);
-        io.github.kvelzer.mpvtv.core.DiagnosticLog.event(context, "MpvEngine", "event=" + event);
-      } else if ("file-loaded".equals(event)) {
-        trackMetadata = null;
-        chapterMetadata = null;
-        ready = true;
-        status = "";
-      } else if ("end-file".equals(event))
-        ready = false;
+  public String pollEvent() {
+    synchronized (pollLock) {
+      if (eventState.isReleased()) return null;
+      long epochBefore = eventState.epoch();
+      String event;
+      lifetime.readLock().lock();
+      try {
+        event = handle == 0 ? null : nativePoll(handle);
+      } finally {
+        lifetime.readLock().unlock();
+      }
+      if (cacheProperties) syncObserved();
+      String accepted = eventState.applyPolledEvent(epochBefore, event);
+      if (accepted != null && accepted.startsWith("error:")) {
+        io.github.kvelzer.mpvtv.core.DiagnosticLog.event(context, "MpvEngine", "event=" + accepted);
+      }
+      return accepted;
     }
-    return event;
   }
   @Override
   public synchronized void release() {
-    stopDiskMonitor();
+    eventState.markReleased();
     synchronized (cacheControlLock) {
       loadGeneration++;
       bufferUpdateGeneration++;
+      appliedPlanVersion++;
+      cacheTracker.close();
     }
     subtitleInput.close();
     lifetime.writeLock().lock();

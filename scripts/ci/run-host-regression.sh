@@ -36,10 +36,14 @@ suites=(
   tests/folder-delete-planner/run.sh
   tests/http-origin/run.sh
   tests/metadata-sort/run.sh
+  tests/native-build-hygiene/run.sh
   tests/native-clock/run.sh
+  tests/native-overlay/run.sh
   tests/native-region-host/run.sh
   tests/network-online-host/run.sh
   tests/pgs/run.sh
+  tests/playback-state-host/run.sh
+  tests/smb-host/run.sh
 )
 
 for suite in "${suites[@]}"; do
