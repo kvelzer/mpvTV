@@ -895,6 +895,75 @@ public final class LibraryHostTest {
             "PlaybackStateStore.clearCache() drops RAM cache without mutating persisted markers");
     }
 
+    private static void testLibraryMenuEntries() {
+        // 1. Default library mode on API 23+ (14 items including Video access & Settings)
+        List<LibraryMenuEntries.Entry> api34 = LibraryMenuEntries.build(
+            false, false, false, false, false, false, false, false, 34);
+        check(api34.size() == 14, "Default API 34 menu has 14 entries");
+        check("Refresh".equals(api34.get(0).title)
+            && "Choose folder".equals(api34.get(8).title)
+            && "Video access".equals(api34.get(9).title)
+            && "All file access".equals(api34.get(10).title)
+            && "Settings".equals(api34.get(11).title)
+            && "Playback history".equals(api34.get(13).title),
+            "Default API 34 menu preserves exact item order including Video access and Settings");
+        boolean allEnabled = true;
+        for (LibraryMenuEntries.Entry e : api34) if (!e.enabled) allEnabled = false;
+        check(allEnabled, "All default menu entries are enabled");
+
+        // 2. Default library mode on API 21 (13 items, no Video access)
+        List<LibraryMenuEntries.Entry> api21 = LibraryMenuEntries.build(
+            false, false, false, false, false, false, false, false, 21);
+        check(api21.size() == 13 && "All file access".equals(api21.get(9).title),
+            "Default API 21 menu omits Video access");
+
+        // 3. Default library mode with recoveryNeeded=true prepends recovery entries
+        List<LibraryMenuEntries.Entry> rec = LibraryMenuEntries.build(
+            false, false, false, false, false, false, false, true, 34);
+        check(rec.size() == 16
+            && "Folder recovery details".equals(rec.get(0).title) && rec.get(0).enabled
+            && "Retry folder recovery".equals(rec.get(1).title) && rec.get(1).enabled
+            && "Refresh".equals(rec.get(2).title),
+            "Recovery entries prepend in exact order");
+
+        // 4. Folder selection mode preserves enabled/disabled states for folder operations
+        List<LibraryMenuEntries.Entry> folderMulti = LibraryMenuEntries.build(
+            true, true, false, true, false, false, false, false, 34);
+        check(folderMulti.size() == 11
+            && "Rename folder".equals(folderMulti.get(0).title) && !folderMulti.get(0).enabled
+            && "Delete folder".equals(folderMulti.get(1).title) && !folderMulti.get(1).enabled
+            && "Copy folder".equals(folderMulti.get(2).title) && !folderMulti.get(2).enabled
+            && "Move folder".equals(folderMulti.get(3).title) && !folderMulti.get(3).enabled
+            && "Play".equals(folderMulti.get(4).title) && folderMulti.get(4).enabled
+            && "Clear selection".equals(folderMulti.get(10).title) && folderMulti.get(10).enabled,
+            "Multi-folder playable selection disables single-folder ops and enables playable actions");
+
+        List<LibraryMenuEntries.Entry> folderSingleNonPlayable = LibraryMenuEntries.build(
+            true, true, false, false, true, true, true, false, 34);
+        check(folderSingleNonPlayable.size() == 6
+            && folderSingleNonPlayable.get(0).enabled
+            && folderSingleNonPlayable.get(3).enabled
+            && "Select all".equals(folderSingleNonPlayable.get(4).title)
+            && "Clear selection".equals(folderSingleNonPlayable.get(5).title),
+            "Non-playable folder selection preserves minimal selection actions");
+
+        // 5. Media selection mode & empty selection mode
+        List<LibraryMenuEntries.Entry> mediaSel = LibraryMenuEntries.build(
+            true, false, true, true, false, false, false, false, 34);
+        check(mediaSel.size() == 12
+            && "Play".equals(mediaSel.get(0).title)
+            && "Rebuild thumbnail".equals(mediaSel.get(9).title)
+            && "Clear selection".equals(mediaSel.get(11).title),
+            "Media selection menu preserves exact 12 actions");
+
+        List<LibraryMenuEntries.Entry> emptySel = LibraryMenuEntries.build(
+            true, false, false, false, false, false, false, false, 34);
+        check(emptySel.size() == 2
+            && "Select all".equals(emptySel.get(0).title)
+            && "Clear selection".equals(emptySel.get(1).title),
+            "Empty selection menu exposes Select all and Clear selection");
+    }
+
     public static void main(String[] args) throws Exception {
         testLibraryPlannerExactEquivalence();
         testPlaybackStateStoreMarkersAndCacheInvalidation();
@@ -905,6 +974,7 @@ public final class LibraryHostTest {
         testMetadataAndThumbnailCancellationAndNonBlockingCallbacks();
         testThumbnailDeferredSkipRetryAndDetachedSignalCancel();
         testThumbnailOffUiCancelTrimMemoryAndStoreClearCache();
+        testLibraryMenuEntries();
         System.out.println("LibraryHostTest PASS (" + passed + " checks)");
     }
 }

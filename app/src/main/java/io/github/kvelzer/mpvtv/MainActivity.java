@@ -69,7 +69,15 @@ public final class MainActivity extends Activity {
     private boolean sortNeedsFrameRate;
     private Cancellation scan;
     private Future<?> scanTask;
-    private LinearLayout toolbar,searchBar;
+    private FrameLayout rootContainer, menuOverlay;
+    private ScrollView menuScroll;
+    private LinearLayout mainContent, toolbar, searchBar, menuList;
+    private final ArrayList<TextView> menuRowPool = new ArrayList<>();
+    private boolean menuOpen;
+    private int mainContentImportantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO;
+    private View menuPreviousFocus;
+    private TextView menuFirstFocusable;
+    private Row menuTemporaryRow;
     private IconView navigateUp, lastButton;
     private ListView list;
     private GridView grid;
@@ -183,10 +191,14 @@ public final class MainActivity extends Activity {
         out.putStringArrayList("selected_folders",new ArrayList<>(selectedFolders));out.putBoolean("selection_active",selectionMode);
     }
     private void buildUi() {
+        FrameLayout root = new FrameLayout(this);
+        rootContainer = root;
+        setContentView(root);
         LinearLayout layout = new LinearLayout(this); layout.setOrientation(LinearLayout.VERTICAL); layout.setBackgroundColor(Ui.bgColor(this));
+        mainContent = layout;
         boolean tv = appliedTvMode = Ui.isTelevision(this);
         if (tv) layout.setPadding(Ui.tvOverscanH(this), Ui.tvOverscanV(this), Ui.tvOverscanH(this), Ui.tvOverscanV(this));
-        setContentView(layout);
+        root.addView(layout, new FrameLayout.LayoutParams(-1, -1));
         Ui.applySystemBarInsets(layout, true, true, true);
         toolbar = new LinearLayout(this); toolbar.setGravity(Gravity.CENTER_VERTICAL); toolbar.setBackgroundColor(Ui.barColor(this));
         layout.addView(toolbar, new LinearLayout.LayoutParams(-1, Ui.dp(this,56)));
@@ -267,6 +279,29 @@ public final class MainActivity extends Activity {
         return row.item != null ? "m:" + row.item.uri : "f:" + row.folder;
     }
     @Override public boolean onKeyDown(int keyCode, android.view.KeyEvent event) {
+        if (menuOpen) {
+            if (keyCode == android.view.KeyEvent.KEYCODE_MENU || keyCode == android.view.KeyEvent.KEYCODE_ESCAPE) {
+                if (event.getRepeatCount() == 0) dismissMenu(false);
+                return true;
+            }
+            if (keyCode == android.view.KeyEvent.KEYCODE_DPAD_UP
+                    || keyCode == android.view.KeyEvent.KEYCODE_DPAD_DOWN
+                    || keyCode == android.view.KeyEvent.KEYCODE_DPAD_LEFT
+                    || keyCode == android.view.KeyEvent.KEYCODE_DPAD_RIGHT) {
+                View cur = getCurrentFocus();
+                if ((cur == null || cur.getParent() != menuList) && menuFirstFocusable != null
+                        && menuFirstFocusable.requestFocus()) {
+                    return true;
+                }
+            }
+            if (keyCode == android.view.KeyEvent.KEYCODE_SEARCH
+                    || keyCode == android.view.KeyEvent.KEYCODE_INFO
+                    || keyCode == android.view.KeyEvent.KEYCODE_MEDIA_PLAY
+                    || keyCode == android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) {
+                return true;
+            }
+            return super.onKeyDown(keyCode, event);
+        }
         if (keyCode == android.view.KeyEvent.KEYCODE_SEARCH) { openSearch(); return true; }
         if (keyCode == android.view.KeyEvent.KEYCODE_MENU || keyCode == android.view.KeyEvent.KEYCODE_INFO) {
             if (event.getRepeatCount() != 0) return true;
@@ -321,6 +356,7 @@ public final class MainActivity extends Activity {
         activityStopped=true;
         folderDeleteGeneration++;if(folderDeletion!=null)folderDeletion.cancel();
         if(folderDeleteDialog!=null&&!directoryBusy)folderDeleteDialog.dismiss();
+        dismissMenu(false);
         // Discovery belongs to the visible library. onResume starts a fresh scan.
         if(scan!=null)scan.cancel();
         if(scanTask!=null)scanTask.cancel(true);
@@ -484,7 +520,7 @@ public final class MainActivity extends Activity {
         if (!rows.isEmpty() && !searchExpanded && Ui.isTelevision(this)) {
             final int targetPos = restorePos >= 0 ? restorePos : 0;
             active.post(() -> {
-                if (destroyed || generation != focusGeneration || searchExpanded || rows.isEmpty()) return;
+                if (destroyed || generation != focusGeneration || searchExpanded || rows.isEmpty() || menuOpen) return;
                 int clamped = Math.min(targetPos, rows.size() - 1);
                 active.setSelection(clamped);
                 if (getCurrentFocus() == null || getCurrentFocus().getParent() == toolbar) {
@@ -635,40 +671,170 @@ public final class MainActivity extends Activity {
     private void menu(View anchor) {
         menu(anchor, null);
     }
+    private void ensureMenuOverlay() {
+        if (menuOverlay != null || rootContainer == null) return;
+        FrameLayout scrim = new FrameLayout(this);
+        scrim.setVisibility(View.GONE);
+        scrim.setClickable(true);
+        scrim.setFocusable(false);
+        scrim.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        scrim.setOnClickListener(v -> dismissMenu(false));
+        ScrollView scroll = new ScrollView(this);
+        scroll.setVerticalScrollBarEnabled(true);
+        scroll.setSmoothScrollingEnabled(false);
+        scroll.setClickable(true);
+        scroll.setFocusable(false);
+        android.graphics.drawable.GradientDrawable card = new android.graphics.drawable.GradientDrawable();
+        card.setCornerRadius(Ui.dp(this, 6));
+        card.setColor(appliedDarkTheme ? 0xff1e1a2e : 0xffffffff);
+        card.setStroke(Math.max(1, Ui.dp(this, 1)), appliedDarkTheme ? 0x66a78bfa : 0x331c1926);
+        scroll.setBackground(card);
+        scroll.setElevation(Ui.dp(this, 6));
+        scroll.setClipToOutline(true);
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setMinimumWidth(Ui.dp(this, 204));
+        int vPad = Ui.dp(this, 6);
+        panel.setPadding(0, vPad, 0, vPad);
+        scroll.addView(panel, new FrameLayout.LayoutParams(-2, -2));
+        FrameLayout.LayoutParams cardParams = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END);
+        cardParams.topMargin = Ui.dp(this, 4);
+        cardParams.bottomMargin = Ui.dp(this, 8);
+        cardParams.setMarginEnd(Ui.dp(this, 8));
+        cardParams.setMarginStart(Ui.dp(this, 8));
+        scrim.addView(scroll, cardParams);
+        rootContainer.addView(scrim, new FrameLayout.LayoutParams(-1, -1));
+        menuOverlay = scrim;
+        menuScroll = scroll;
+        menuList = panel;
+    }
+    private boolean dismissMenu(boolean accepted) {
+        if (!menuOpen) return false;
+        menuOpen = false;
+        Row temp = menuTemporaryRow;
+        View previousFocus = menuPreviousFocus;
+        menuTemporaryRow = null;
+        menuPreviousFocus = null;
+        menuFirstFocusable = null;
+        if (menuOverlay != null) menuOverlay.setVisibility(View.GONE);
+        if (mainContent != null) {
+            mainContent.setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);
+            mainContent.setImportantForAccessibility(mainContentImportantForAccessibility);
+        }
+        if (!accepted && temp != null && !destroyed && selectedCount() == 1 && isSelected(temp)) {
+            clearSelection();
+            render(rowKey(temp));
+        } else if (!destroyed && previousFocus != null
+                && previousFocus.isAttachedToWindow()
+                && previousFocus.getVisibility() == View.VISIBLE
+                && previousFocus.isFocusable()) {
+            previousFocus.requestFocus();
+        }
+        return true;
+    }
     private void menu(View anchor, Row temporaryRow) {
+        if (menuOpen) { dismissMenu(false); return; }
         if(directoryBusy){Ui.message(this,"Finishing folder operation…");return;}
         if(folderDeletion!=null&&folderDeleteDialog==null){Ui.message(this,"Checking selected folder…");return;}
+        if (rootContainer == null) return;
+        menuPreviousFocus = getCurrentFocus();
+        menuTemporaryRow = temporaryRow;
         if (temporaryRow != null) selectRow(temporaryRow);
-        PopupMenu popup=new PopupMenu(this,anchor);
-        String[] choices=!selectionMode?new String[]{"Refresh","View","Sort","Fields","Search history","Network shares","Open URL","Open video","Choose folder","All file access","Settings","Play last","Playback history"}
-            :!selectedFolders.isEmpty()?canPlaySelection()?new String[]{"Play","Play with decoder","Select all","Share","Hide folder","Properties","Clear selection"}:new String[]{"Select all","Clear selection"}
-            :selected.isEmpty()?new String[]{"Select all","Clear selection"}
-            :new String[]{"Play","Play with decoder","Select all","Mark as…","Rename","Delete","Move","Copy","Share","Rebuild thumbnail","Properties","Clear selection"};
-        if(!selectedFolders.isEmpty())popup.getMenu().add("Rename folder").setEnabled(canRenameFolder());
-        if(!selectedFolders.isEmpty())popup.getMenu().add("Delete folder").setEnabled(canDeleteFolder());
-        if(!selectedFolders.isEmpty())popup.getMenu().add("Copy folder").setEnabled(canTransferFolder());
-        if(!selectedFolders.isEmpty())popup.getMenu().add("Move folder").setEnabled(canTransferFolder());
-        if(recoveryNeeded()){popup.getMenu().add("Folder recovery details");popup.getMenu().add("Retry folder recovery");}
-        for(String value:choices) {
-            popup.getMenu().add(value);
-            if(value.equals("Choose folder") && Build.VERSION.SDK_INT>=23)popup.getMenu().add("Video access");
+        List<LibraryMenuEntries.Entry> entries = LibraryMenuEntries.build(
+            selectionMode, !selectedFolders.isEmpty(), !selected.isEmpty(),
+            canPlaySelection(), canRenameFolder(), canDeleteFolder(), canTransferFolder(),
+            recoveryNeeded(), Build.VERSION.SDK_INT);
+        ensureMenuOverlay();
+        if (mainContent != null) {
+            menuOverlay.setPadding(mainContent.getPaddingLeft(), mainContent.getPaddingTop(),
+                mainContent.getPaddingRight(), mainContent.getPaddingBottom());
         }
-        // A temporary row selection belongs to this popup until an action
-        // explicitly accepts it. Back must not clear a deliberate multi-select.
-        final boolean[] accepted = {false};
-        popup.setOnMenuItemClickListener(item -> {
-            accepted[0] = true;
-            if (temporaryRow != null) render(rowKey(temporaryRow));
-            action(item.getTitle().toString());
-            return true;
-        });
-        if (temporaryRow != null) popup.setOnDismissListener(ignored -> {
-            if (!accepted[0] && !destroyed && selectedCount() == 1 && isSelected(temporaryRow)) {
-                clearSelection();
-                render(rowKey(temporaryRow));
+        int enabledColor = appliedDarkTheme ? 0xfff5f3ff : 0xff1c1926;
+        int disabledColor = appliedDarkTheme ? 0x66f5f3ff : 0x661c1926;
+        int hPad = Ui.dp(this, 16);
+        int vPad = Ui.dp(this, 10);
+        int minH = Ui.dp(this, 44);
+        while (menuRowPool.size() < entries.size()) {
+            TextView row = new TextView(this);
+            row.setId(View.generateViewId());
+            row.setTextSize(15);
+            row.setSingleLine(true);
+            row.setEllipsize(TextUtils.TruncateAt.END);
+            row.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+            row.setMinHeight(minH);
+            row.setPadding(hPad, vPad, hPad, vPad);
+            row.setBackground(Ui.focusDrawable(this, 4, 0x00000000));
+            menuList.addView(row, new LinearLayout.LayoutParams(-1, -2));
+            menuRowPool.add(row);
+        }
+        ArrayList<TextView> focusableRows = new ArrayList<>(entries.size());
+        for (int i = 0; i < menuRowPool.size(); i++) {
+            TextView row = menuRowPool.get(i);
+            if (i >= entries.size()) {
+                row.setVisibility(View.GONE);
+                row.setOnClickListener(null);
+                row.setOnKeyListener(null);
+                continue;
             }
-        });
-        popup.show();
+            final LibraryMenuEntries.Entry entry = entries.get(i);
+            row.setVisibility(View.VISIBLE);
+            row.setText(entry.title);
+            row.setEnabled(entry.enabled);
+            row.setFocusable(entry.enabled);
+            row.setClickable(entry.enabled);
+            row.setTextColor(entry.enabled ? enabledColor : disabledColor);
+            if (entry.enabled) {
+                focusableRows.add(row);
+                row.setOnClickListener(v -> {
+                    Row temp = menuTemporaryRow;
+                    dismissMenu(true);
+                    if (temp != null) render(rowKey(temp));
+                    action(entry.title);
+                });
+            } else {
+                row.setOnClickListener(null);
+                row.setOnKeyListener(null);
+            }
+        }
+        for (int i = 0; i < focusableRows.size(); i++) {
+            final int index = i;
+            TextView row = focusableRows.get(i);
+            int selfId = row.getId();
+            row.setNextFocusLeftId(selfId);
+            row.setNextFocusRightId(selfId);
+            row.setNextFocusUpId(i == 0 ? selfId : focusableRows.get(i - 1).getId());
+            row.setNextFocusDownId(i == focusableRows.size() - 1 ? selfId : focusableRows.get(i + 1).getId());
+            row.setOnKeyListener((v, keyCode, event) -> {
+                if (event.getAction() != android.view.KeyEvent.ACTION_DOWN) return false;
+                if (keyCode == android.view.KeyEvent.KEYCODE_DPAD_LEFT
+                        || keyCode == android.view.KeyEvent.KEYCODE_DPAD_RIGHT) {
+                    return true;
+                }
+                if (keyCode == android.view.KeyEvent.KEYCODE_DPAD_UP) {
+                    if (index > 0) focusableRows.get(index - 1).requestFocus();
+                    return true;
+                }
+                if (keyCode == android.view.KeyEvent.KEYCODE_DPAD_DOWN) {
+                    if (index + 1 < focusableRows.size()) focusableRows.get(index + 1).requestFocus();
+                    return true;
+                }
+                return false;
+            });
+        }
+        menuScroll.scrollTo(0, 0);
+        if (mainContent != null) {
+            mainContent.clearFocus();
+            mainContent.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+            mainContentImportantForAccessibility = mainContent.getImportantForAccessibility();
+            mainContent.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+        }
+        menuOverlay.setVisibility(View.VISIBLE);
+        menuOpen = true;
+        menuFirstFocusable = focusableRows.isEmpty() ? null : focusableRows.get(0);
+        if (menuFirstFocusable != null) {
+            menuFirstFocusable.requestFocus();
+            menuFirstFocusable.sendAccessibilityEvent(android.view.accessibility.AccessibilityEvent.TYPE_VIEW_FOCUSED);
+        }
     }
     private List<MediaItem> selection() { List<MediaItem> output=new ArrayList<>(); for(MediaItem item:media)if(selected.contains(item.uri))output.add(item); return output; }
     private void action(String choice) {
@@ -1133,6 +1299,7 @@ public final class MainActivity extends Activity {
         folder=null;folderTrail.clear();clearSelection();pendingSources.clear();rowMarkers.clear();lastPlayedItem=null;lastPlayedUri=null;
     }
     private void beginDirectoryWork() {
+        dismissMenu(false);
         sortMetadata.cancel();
         directoryBusy=true;if(scan!=null)scan.cancel();if(scanTask!=null)scanTask.cancel(true);
         for(Cancellation token:thumbnailRequests)token.cancel();thumbnailRequests.clear();
@@ -1470,6 +1637,7 @@ public final class MainActivity extends Activity {
     }
     private void persistGrant(Uri uri,int flags) { try { getContentResolver().takePersistableUriPermission(uri,flags&(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_WRITE_URI_PERMISSION)); }catch(SecurityException ignored) { } }
     @Override public void onBackPressed() {
+        if(dismissMenu(false))return;
         if(selectionMode){clearSelection();render();}
         else if(searchExpanded){closeSearch();}
         else if(!query.isEmpty()){query="";render();}
@@ -1480,7 +1648,7 @@ public final class MainActivity extends Activity {
         }
         else super.onBackPressed();
     }
-    @Override public void onDestroy() { cancelProperties();propertiesExecutor.shutdownNow();if(sortMetadata!=null)sortMetadata.cancel();activityStopped=true;destroyed=true;folderDeleteGeneration++;if(folderDeletion!=null)folderDeletion.cancel();if(folderDeleteDialog!=null)folderDeleteDialog.dismiss();if(!isChangingConfigurations()&&fileTransfer!=null)fileTransfer.cancel();if(fileTransferDialog!=null)fileTransferDialog.dismiss();if(scan!=null)scan.cancel();if(scanTask!=null)scanTask.cancel(true);for(Cancellation token:thumbnailRequests)token.cancel();thumbnailRequests.clear();workers.shutdownNow();super.onDestroy(); }
+    @Override public void onDestroy() { dismissMenu(false);cancelProperties();propertiesExecutor.shutdownNow();if(sortMetadata!=null)sortMetadata.cancel();activityStopped=true;destroyed=true;folderDeleteGeneration++;if(folderDeletion!=null)folderDeletion.cancel();if(folderDeleteDialog!=null)folderDeleteDialog.dismiss();if(!isChangingConfigurations()&&fileTransfer!=null)fileTransfer.cancel();if(fileTransferDialog!=null)fileTransferDialog.dismiss();if(scan!=null)scan.cancel();if(scanTask!=null)scanTask.cancel(true);for(Cancellation token:thumbnailRequests)token.cancel();thumbnailRequests.clear();workers.shutdownNow();super.onDestroy(); }
     private static String message(Exception error) { return error.getMessage()==null?error.getClass().getSimpleName():error.getMessage(); }
     private static void updateRowSelection(View view,String name,boolean selected) {
         view.setSelected(selected);

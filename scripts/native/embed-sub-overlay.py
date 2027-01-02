@@ -967,7 +967,7 @@ bool mpvtv_mkv_sub_gap(struct demuxer *demuxer, int track, double now)
 
 def patch_track_cache(original):
     """Reuse compressed audio and subtitle packets in the network demux cache."""
-    data = b"/* Modified 2026-12-31 by kvelzer for mpvTV: share bounded audio and subtitle history. */\n" + original
+    data = b"/* Modified 2026-12-31, 2027-01-02 by kvelzer for mpvTV: share bounded audio and subtitle history. */\n" + original
 
     def change(old, new):
         nonlocal data
@@ -976,7 +976,10 @@ def patch_track_cache(original):
     change("    bool using_network_cache_opts;", """    bool using_network_cache_opts;
     struct demux_stream *passive[64];
     int retained_tracks;
-    int text_tracks;""")
+    int text_tracks;
+    int audio_tracks;
+    int bitmap_tracks;
+    bool trim_passive_pending;""")
     change("    bool selected;          // user wants packets from this stream", """    // Passive collection never starts a decoder.
     enum { KEEP_NONE, KEEP_TEXT, KEEP_PGS, KEEP_DVB, KEEP_DVD,
            KEEP_STATEFUL, KEEP_AUDIO } retention;
@@ -984,8 +987,16 @@ def patch_track_cache(original):
     change("    uint64_t tail_cum_pos;  // cumulative size including tail packet", """    uint64_t tail_cum_pos;  // cumulative size including tail packet
     bool sub_pruned;
     bool track_gap;           // incomplete coverage until a fresh range
+    bool track_capped;        // retained prefix intact up to capped_ts
     bool track_resuming;      // skip only previously cached file positions
-    double sub_lost_end;    // latest end of any evicted subtitle""")
+    double sub_lost_end;    // latest end of any evicted subtitle
+    double capped_ts;       // latest demuxed timestamp covered before capping
+    double max_sub_reorder; // max observed backward PTS step on subtitle stream""")
+    change("static void prune_old_packets(struct demux_internal *in);", """static void prune_old_packets(struct demux_internal *in);
+static void initiate_refresh_seek(struct demux_internal *in,
+                                  struct demux_stream *stream,
+                                  double start_ts);
+static void mark_stream_eof(struct demux_stream *ds);""")
     change("    queue->head = dp->next;", """    if (queue->ds->retention == KEEP_TEXT) {
         double end = dp->pts != MP_NOPTS_VALUE && dp->duration > 0
                    ? dp->pts + dp->duration : INFINITY;
@@ -998,11 +1009,15 @@ def patch_track_cache(original):
     change("    queue->head = queue->tail = NULL;", """    queue->head = queue->tail = NULL;
     queue->sub_pruned = false;
     queue->track_gap = false;
+    queue->track_capped = false;
     queue->track_resuming = false;
-    queue->sub_lost_end = MP_NOPTS_VALUE;""")
+    queue->sub_lost_end = MP_NOPTS_VALUE;
+    queue->capped_ts = MP_NOPTS_VALUE;
+    queue->max_sub_reorder = 0;""")
 
     anchor = "static void update_stream_selection_state(struct demux_internal *in,"
-    change(anchor, """// Passive packets have no reader_head. They count against the existing
+    change(anchor, """/* MPVTV_TRACK_CACHE_HELPERS_BEGIN */
+// Passive packets have no reader_head. They count against the existing
 // back buffer and can be evicted by prune_old_packets like any other data.
 static void discard_passive_track(struct demux_queue *q)
 {
@@ -1017,23 +1032,179 @@ static uint64_t track_bytes(struct demux_queue *q)
     return bytes + q->index_size * sizeof(*q->index);
 }
 
-// Reserve text history independently. Audio and bitmap queues may borrow
-// each other's unused space within the original combined back-cache cap.
-// Count the candidate even during promotion, when it is already selected.
-static bool track_fits(struct demux_queue *q, size_t extra)
+static uint64_t track_total_bytes(struct demux_stream *ds)
+{
+    uint64_t bytes = 0;
+    struct demux_internal *in = ds->in;
+    for (int i = 0; i < in->num_ranges; i++)
+        bytes += track_bytes(in->ranges[i]->streams[ds->index]);
+    return bytes;
+}
+
+static void discard_passive_stream_all_ranges(struct demux_stream *ds)
+{
+    assert(!ds->selected);
+    struct demux_internal *in = ds->in;
+    for (int i = 0; i < in->num_ranges; i++)
+        discard_passive_track(in->ranges[i]->streams[ds->index]);
+}
+
+static double active_play_ts(struct demux_internal *in)
+{
+    double ts = MP_NOPTS_VALUE;
+    for (int n = 0; n < in->num_streams; n++) {
+        struct demux_stream *ds = in->streams[n]->ds;
+        if (ds->selected && ds->eager && ds->base_ts != MP_NOPTS_VALUE)
+            ts = MP_PTS_MIN(ts, ds->base_ts);
+    }
+    return ts;
+}
+
+static bool range_started_at_bof(struct demux_cached_range *range)
+{
+    bool any = false;
+    for (int n = 0; n < range->num_streams; n++) {
+        struct demux_queue *q = range->streams[n];
+        if (q->ds->selected && q->ds->eager) {
+            any = true;
+            if (!q->is_bof)
+                return false;
+        }
+    }
+    return any;
+}
+
+static void refresh_pruned_queue_start(struct demux_queue *q)
+{
+    q->keyframe_first = q->head;
+    while (q->keyframe_first && !q->keyframe_first->keyframe)
+        q->keyframe_first = q->keyframe_first->next;
+    if (q->seek_start != MP_NOPTS_VALUE)
+        q->last_pruned = q->seek_start;
+    double kf_min;
+    compute_keyframe_times(q->keyframe_first, &kf_min, NULL);
+    q->seek_start = kf_min != MP_NOPTS_VALUE
+                  ? kf_min + q->ds->sh->seek_preroll : MP_NOPTS_VALUE;
+}
+
+// Trim already-played packets strictly behind current playback from an
+// inactive queue so live track switches at play_ts stay covered.
+static uint64_t prune_passive_head(struct demux_queue *q, double play_ts,
+                                   uint64_t need)
+{
+    struct demux_stream *ds = q->ds;
+    if (ds->selected || ds->reader_head || !q->head ||
+        play_ts == MP_NOPTS_VALUE || !need)
+        return 0;
+
+    uint64_t before = track_bytes(q);
+    bool pruned = false;
+    if (ds->retention == KEEP_AUDIO) {
+        double cutoff = play_ts - 2.0 - ds->sh->seek_preroll;
+        while (q->head && q->head->next && before - track_bytes(q) < need) {
+            double pts = q->head->pts;
+            if (pts == MP_NOPTS_VALUE || pts >= cutoff)
+                break;
+            remove_head_packet(q);
+            pruned = true;
+        }
+    } else if (ds->retention == KEEP_TEXT) {
+        double cutoff = play_ts - 10.0;
+        while (q->head && before - track_bytes(q) < need) {
+            struct demux_packet *dp = q->head;
+            if (dp->pts == MP_NOPTS_VALUE || dp->duration <= 0 ||
+                dp->pts + dp->duration >= cutoff)
+                break;
+            remove_head_packet(q);
+            pruned = true;
+        }
+    } else if (ds->type == STREAM_SUB) {
+        struct demux_packet *keep_restart = NULL;
+        for (struct demux_packet *p = q->head; p; p = p->next) {
+            if (p->pts != MP_NOPTS_VALUE && p->pts <= play_ts && p->track_restart)
+                keep_restart = p;
+        }
+        while (keep_restart && q->head && q->head != keep_restart &&
+               before - track_bytes(q) < need) {
+            remove_head_packet(q);
+            pruned = true;
+        }
+    }
+    if (pruned)
+        refresh_pruned_queue_start(q);
+    uint64_t after = track_bytes(q);
+    return before > after ? before - after : 0;
+}
+
+// Trim far-future packets from an inactive audio queue so a newly deselected
+// stream fits inside its remaining pool budget as a capped prefix.
+static bool trim_passive_tail(struct demux_queue *q, uint64_t max_bytes,
+                              double play_ts)
+{
+    struct demux_stream *ds = q->ds;
+    if (ds->selected || ds->reader_head || ds->retention != KEEP_AUDIO ||
+        !q->head || !q->correct_pos)
+        return false;
+    uint64_t index_bytes = q->index_size * sizeof(*q->index);
+    if (max_bytes <= index_bytes)
+        return false;
+
+    struct demux_packet *new_tail = NULL;
+    struct demux_packet *last_kf = NULL;
+    for (struct demux_packet *dp = q->head; dp; dp = dp->next) {
+        uint64_t next_cum = dp->next ? dp->next->cum_pos : q->tail_cum_pos;
+        uint64_t kept = (next_cum - q->head->cum_pos) + index_bytes;
+        if (kept > max_bytes)
+            break;
+        new_tail = dp;
+        if (dp->keyframe)
+            last_kf = dp;
+    }
+    if (!new_tail || !new_tail->next || !last_kf ||
+        new_tail->pts == MP_NOPTS_VALUE ||
+        (play_ts != MP_NOPTS_VALUE && new_tail->pts <= play_ts + 2.0))
+        return false;
+
+    uint64_t new_tail_cum = new_tail->next->cum_pos;
+    while (q->num_index > 0 &&
+           QUEUE_INDEX_ENTRY(q, q->num_index - 1).pkt->cum_pos > new_tail->cum_pos)
+        q->num_index--;
+
+    struct demux_packet *cut = new_tail->next;
+    new_tail->next = NULL;
+    while (cut) {
+        struct demux_packet *dn = cut->next;
+        talloc_free(cut);
+        cut = dn;
+    }
+    ds->in->total_bytes -= q->tail_cum_pos - new_tail_cum;
+    q->tail = new_tail;
+    q->tail_cum_pos = new_tail_cum;
+    q->last_pos = new_tail->pos;
+    q->last_dts = new_tail->dts;
+    q->last_ts = new_tail->pts;
+    q->is_eof = false;
+    q->keyframe_latest = last_kf;
+    q->seek_end = new_tail->pts;
+    q->track_capped = true;
+    q->capped_ts = new_tail->pts;
+    return true;
+}
+
+static uint64_t passive_budget_info(struct demux_queue *q, size_t extra,
+                                    uint64_t *out_total)
 {
     struct demux_stream *ds = q->ds;
     struct demux_internal *in = ds->in;
-    if (!ds->retention || !in->seekable_cache || in->back_demuxing)
-        return false;
     uint64_t share = in->max_bytes_bw / 8;
     bool text = ds->retention == KEEP_TEXT;
-    uint64_t limit = text ? MPMIN(share, 1024 * 1024) / in->text_tracks
-        : ds->retention == KEEP_AUDIO ? 24 * 1024 * 1024 : 8 * 1024 * 1024;
     uint64_t total = extra, borrowed = 0;
     for (int n = 0; n < in->retained_tracks; n++) {
         struct demux_stream *other = in->passive[n];
-        if (other != ds && (other->selected || text || other->retention == KEEP_TEXT))
+        if (other != ds && other->selected)
+            continue;
+        bool other_text = other->retention == KEEP_TEXT;
+        if (text != other_text)
             continue;
         for (int i = 0; i < in->num_ranges; i++) {
             uint64_t bytes = track_bytes(in->ranges[i]->streams[other->index]);
@@ -1043,17 +1214,58 @@ static bool track_fits(struct demux_queue *q, size_t extra)
                 borrowed += bytes;
         }
     }
-    if (!text) {
-        uint64_t pool = MPMIN(3 * share, 24 * 1024 * 1024) +
-                        MPMIN(2 * share, 8 * 1024 * 1024);
-        limit = MPMIN(limit, pool - MPMIN(pool, borrowed));
+    uint64_t limit;
+    if (text) {
+        limit = MPMIN(share, 1024 * 1024);
+    } else {
+        uint64_t audio_cap = MPMIN(3 * share, 24 * 1024 * 1024);
+        uint64_t bitmap_cap = MPMIN(2 * share, 8 * 1024 * 1024);
+        uint64_t pool = audio_cap + bitmap_cap;
+        uint64_t reserve = 0;
+        if (ds->retention == KEEP_AUDIO && in->bitmap_tracks > 0)
+            reserve = MPMIN(bitmap_cap / 4, 1024 * 1024);
+        else if (ds->retention != KEEP_AUDIO && in->audio_tracks > 0)
+            reserve = MPMIN(audio_cap / 4, 2 * 1024 * 1024);
+        uint64_t effective_borrowed = MPMAX(borrowed, reserve);
+        uint64_t hard_cap = ds->retention == KEEP_AUDIO
+                          ? 24 * 1024 * 1024 : 8 * 1024 * 1024;
+        limit = MPMIN(hard_cap, pool - MPMIN(pool, effective_borrowed));
     }
+    if (out_total)
+        *out_total = total;
+    return limit;
+}
+
+// Reserve text history independently. Audio and bitmap queues may borrow
+// each other's unused space within the original combined back-cache cap,
+// while trimming dead behind-playback packets before hitting the cap.
+static bool track_fits(struct demux_queue *q, size_t extra)
+{
+    struct demux_stream *ds = q->ds;
+    struct demux_internal *in = ds->in;
+    if (!ds->retention || !in->seekable_cache || in->back_demuxing ||
+        !in->max_bytes_bw)
+        return false;
+    uint64_t total = 0;
+    uint64_t limit = passive_budget_info(q, extra, &total);
     for (int i = 0; !ds->selected && total > limit && i < in->num_ranges; i++) {
         struct demux_queue *old = in->ranges[i]->streams[ds->index];
         if (old == q)
             break;
         total -= track_bytes(old);
         discard_passive_track(old);
+    }
+    if (!ds->selected && total > limit) {
+        double play_ts = active_play_ts(in);
+        bool text = ds->retention == KEEP_TEXT;
+        for (int n = 0; total > limit && n < in->retained_tracks; n++) {
+            struct demux_stream *other = in->passive[n];
+            if (other->selected || other->type != ds->type ||
+                (other->retention == KEEP_TEXT) != text)
+                continue;
+            uint64_t freed = prune_passive_head(other->queue, play_ts, total - limit);
+            total -= MPMIN(total, freed);
+        }
     }
     return !q->track_gap && total <= limit;
 }
@@ -1062,12 +1274,154 @@ static void trim_passive_track(struct demux_stream *ds)
 {
     if (!ds->retention || ds->selected)
         return;
-    if (!ds->in->seekable_cache || ds->in->back_demuxing) {
-        for (int i = 0; i < ds->in->num_ranges; i++)
-            discard_passive_track(ds->in->ranges[i]->streams[ds->index]);
-    } else if (!track_fits(ds->queue, 0)) {
-        discard_passive_track(ds->queue);
+    struct demux_internal *in = ds->in;
+    if (!in->seekable_cache || in->back_demuxing || !in->max_bytes_bw) {
+        discard_passive_stream_all_ranges(ds);
+        return;
     }
+    if (!track_fits(ds->queue, 0)) {
+        uint64_t total = 0;
+        uint64_t limit = passive_budget_info(ds->queue, 0, &total);
+        if (total <= limit)
+            return;
+        uint64_t own = track_bytes(ds->queue);
+        uint64_t others = total > own ? total - own : 0;
+        uint64_t avail = limit > others ? limit - others : 0;
+        if (!trim_passive_tail(ds->queue, avail, active_play_ts(in)))
+            discard_passive_track(ds->queue);
+    }
+}
+
+static void trim_passive_all(struct demux_internal *in)
+{
+    if (!in->retained_tracks)
+        return;
+    if (!in->seekable_cache || in->back_demuxing || !in->max_bytes_bw) {
+        for (int n = 0; n < in->retained_tracks; n++) {
+            struct demux_stream *ds = in->passive[n];
+            if (!ds->selected)
+                discard_passive_stream_all_ranges(ds);
+        }
+        return;
+    }
+    // Phase 1: Drop older non-current ranges from over-budget passive tracks
+    // (oldest range first) before touching current-range packets.
+    for (int i = 0; i + 1 < in->num_ranges; i++) {
+        for (int n = 0; n < in->retained_tracks; n++) {
+            struct demux_stream *ds = in->passive[n];
+            if (ds->selected)
+                continue;
+            struct demux_queue *old = in->ranges[i]->streams[ds->index];
+            if (!track_bytes(old))
+                continue;
+            uint64_t total = 0;
+            uint64_t limit = passive_budget_info(ds->queue, 0, &total);
+            if (total > limit)
+                discard_passive_track(old);
+        }
+    }
+    // Phase 2: Iteratively trim the largest over-budget passive track across
+    // all ranges, guaranteeing strict byte reduction on every iteration.
+    for (int pass = 0; pass < in->retained_tracks; pass++) {
+        struct demux_stream *largest = NULL;
+        uint64_t largest_bytes = 0;
+        for (int n = 0; n < in->retained_tracks; n++) {
+            struct demux_stream *ds = in->passive[n];
+            if (ds->selected)
+                continue;
+            uint64_t own_all = track_total_bytes(ds);
+            if (!own_all)
+                continue;
+            uint64_t total = 0;
+            uint64_t limit = passive_budget_info(ds->queue, 0, &total);
+            if (total > limit && (!largest || own_all > largest_bytes)) {
+                largest = ds;
+                largest_bytes = own_all;
+            }
+        }
+        if (!largest)
+            break;
+        uint64_t before = track_total_bytes(largest);
+        trim_passive_track(largest);
+        if (track_total_bytes(largest) >= before)
+            discard_passive_stream_all_ranges(largest);
+    }
+}
+
+static bool capped_covers_time(struct demux_queue *q, double now, double margin)
+{
+    if (!q->track_capped)
+        return true;
+    if (q->capped_ts == MP_NOPTS_VALUE || now == MP_NOPTS_VALUE)
+        return false;
+    return now < q->capped_ts - margin - q->max_sub_reorder;
+}
+
+static void continue_capped_track(struct demux_internal *in,
+                                  struct demux_stream *ds, double target)
+{
+    struct demux_queue *q = ds->queue;
+    if (target == MP_NOPTS_VALUE)
+        target = q->capped_ts;
+    MP_VERBOSE(in, "continuing capped %s track %d at %f (cap=%f)\\n",
+               ds->type == STREAM_AUDIO ? "audio" : "subtitle",
+               ds->index, target, q->capped_ts);
+    if (target != MP_NOPTS_VALUE)
+        initiate_refresh_seek(in, ds, target);
+
+    // Handle single-stream normal_seek (which skips clear_queue in
+    // initiate_refresh_seek) and refusal (!refresh_possible or !seekable).
+    if (!in->seeking || q->track_capped) {
+        struct demuxer *demux = in->d_thread;
+        bool seekable = demux->desc->seek && demux->seekable &&
+                        !demux->partially_seekable;
+        if (in->seeking && q->track_capped) {
+            ds_clear_reader_queue_state(ds);
+            clear_queue(q);
+            update_seek_ranges(in->current_range);
+        } else if (seekable && target != MP_NOPTS_VALUE) {
+            MP_VERBOSE(in, "falling back to fresh seek for capped track %d at %f\\n",
+                       ds->index, target);
+            for (int n = 0; n < in->num_streams; n++) {
+                struct demux_stream *s = in->streams[n]->ds;
+                ds_clear_reader_queue_state(s);
+                clear_queue(s->queue);
+            }
+            update_seek_ranges(in->current_range);
+            in->seeking = true;
+            in->seek_flags = SEEK_HR;
+            in->seek_pts = MPMAX(0.0, target - 1.0);
+        } else {
+            q->track_capped = false;
+            q->capped_ts = MP_NOPTS_VALUE;
+            q->max_sub_reorder = 0;
+            if (in->eof)
+                mark_stream_eof(ds);
+        }
+    }
+}
+
+static bool continue_capped_tracks(struct demux_internal *in)
+{
+    if (in->seeking || in->back_demuxing || !in->retained_tracks)
+        return false;
+    double play_ts = active_play_ts(in);
+    for (int n = 0; n < in->retained_tracks; n++) {
+        struct demux_stream *ds = in->passive[n];
+        struct demux_queue *q = ds->queue;
+        if (!ds->selected || !q->track_capped || ds->refreshing)
+            continue;
+        double cur = ds->type == STREAM_AUDIO && ds->base_ts != MP_NOPTS_VALUE
+                   ? ds->base_ts : play_ts;
+        bool need = (ds->type == STREAM_AUDIO && !ds->reader_head) ||
+                    (cur != MP_NOPTS_VALUE && !capped_covers_time(q, cur, 5.0));
+        if (need) {
+            double target = cur != MP_NOPTS_VALUE ? cur : q->capped_ts;
+            continue_capped_track(in, ds, target);
+            return true;
+        }
+    }
+    return false;
 }
 
 // Both queues collected every block in their respective A/V intervals.
@@ -1075,7 +1429,8 @@ static void trim_passive_track(struct demux_stream *ds)
 // file positions and reject any lost cues extending into the reused tail.
 static bool track_joinable(struct demux_queue *left, struct demux_queue *right)
 {
-    if (left->ds->refreshing || left->track_gap || right->track_gap || !left->correct_pos ||
+    if (left->ds->refreshing || left->track_gap || right->track_gap ||
+        left->track_capped || right->track_capped || !left->correct_pos ||
         !right->correct_pos || right->sub_lost_end > left->range->seek_end)
         return false;
     // Audio must have an exact overlap. Never bridge missing samples.
@@ -1090,7 +1445,7 @@ static bool track_joinable(struct demux_queue *left, struct demux_queue *right)
     }
     for (struct demux_packet *p = right->head; p; p = p->next) {
         if (p->pos > left->last_pos)
-            return !left->tail || p->pts >= left->tail->pts;
+            return true;
         if (p->pos == left->last_pos && left->tail &&
             (p->pts != left->tail->pts || p->duration != left->tail->duration))
             return false;
@@ -1132,12 +1487,17 @@ static bool bitmap_restart(struct demux_stream *ds, struct demux_packet *dp)
 static bool stateful_coverage(struct demux_queue *q, double now,
                               struct demux_packet **reader)
 {
-    struct demux_packet *start = q->range->is_bof && !q->sub_pruned
-                               ? q->head : NULL;
+    struct demux_internal *in = q->ds->in;
+    bool bof = q->range->is_bof || range_started_at_bof(q->range) ||
+               in->after_seek_to_start;
+    if (!capped_covers_time(q, now, 1.0))
+        return false;
+    struct demux_packet *start = bof && !q->sub_pruned ? q->head : NULL;
+    double min_pts = MP_NOPTS_VALUE;
     for (struct demux_packet *p = q->head; p; p = p->next) {
-        if (p->pts > now)
-            break;
-        if (p->track_restart)
+        if (p->pts != MP_NOPTS_VALUE)
+            min_pts = MP_PTS_MIN(min_pts, p->pts);
+        if (p->pts != MP_NOPTS_VALUE && p->pts <= now && p->track_restart)
             start = p;
     }
     if (reader)
@@ -1146,13 +1506,14 @@ static bool stateful_coverage(struct demux_queue *q, double now,
         return true;
     // A silent preroll followed by an independent picture can also
     // start a fresh decoder. Never skip a dependent composition.
-    if (!q->sub_pruned && q->head && q->head->pts > now &&
-        q->head->track_restart && q->range->seek_start <= now - 10.0) {
+    if (!q->sub_pruned && q->head && min_pts != MP_NOPTS_VALUE && min_pts > now &&
+        q->head->track_restart && q->range->seek_start != MP_NOPTS_VALUE &&
+        q->range->seek_start <= now - 10.0) {
         if (reader)
             *reader = q->head;
         return true;
     }
-    return !q->head && q->range->is_bof && !q->sub_pruned;
+    return !q->head && bof && !q->sub_pruned;
 }
 
 // mpv synchronizes the reinitialized decoder to the video clock. Give
@@ -1162,6 +1523,8 @@ static bool audio_coverage(struct demux_queue *q, double now,
 {
     if (q->track_gap || !q->head || q->last_ts < now ||
         q->last_ts == MP_NOPTS_VALUE || !q->correct_pos)
+        return false;
+    if (!capped_covers_time(q, now, 1.0))
         return false;
     struct demux_packet *p = find_seek_target(q, now - 0.25, 0);
     if (!p || p->pts == MP_NOPTS_VALUE || p->pts > now + 0.05 ||
@@ -1180,21 +1543,25 @@ static bool track_coverage(struct demux_queue *q, double now,
     struct demux_stream *ds = q->ds;
     struct demux_internal *in = ds->in;
     double ref_pts = now - 10.0;
-    if (q->track_gap || q->sub_lost_end > now || now < q->range->seek_start)
+    bool bof = q->range->is_bof || range_started_at_bof(q->range) ||
+               in->after_seek_to_start;
+    if (q->track_gap || q->sub_lost_end > now ||
+        (q->range->seek_start != MP_NOPTS_VALUE && now < q->range->seek_start))
         return false;
     if (ds->retention == KEEP_AUDIO)
         return audio_coverage(q, now, reader);
     if (ds->retention != KEEP_TEXT)
         return stateful_coverage(q, now, reader);
-    bool covered = q->range->is_bof || q->range->seek_start <= ref_pts;
+    if (!capped_covers_time(q, now, 1.0))
+        return false;
+    bool covered = bof || (q->range->seek_start != MP_NOPTS_VALUE &&
+                           q->range->seek_start <= ref_pts);
     struct demux_packet *first = NULL;
     for (struct demux_packet *p = q->head; p; p = p->next) {
         if (!first && (p->pts >= ref_pts || p->duration <= 0 ||
                        p->pts + p->duration > now))
             first = p;
-        if (p->pts > now)
-            break;
-        if (p->pts + p->duration > now)
+        if (p->pts <= now && p->pts + p->duration > now)
             covered = true;
     }
     // A backward seek can leave less than 10 s of preroll. In a silent
@@ -1202,6 +1569,7 @@ static bool track_coverage(struct demux_queue *q, double now,
     // rediscover the gap. A missing or overlapping cue still needs refresh.
     if (!covered && in->d_thread->desc == &demuxer_desc_matroska &&
         in->seeking_in_progress == MP_NOPTS_VALUE &&
+        q->range->seek_end != MP_NOPTS_VALUE &&
         now <= q->range->seek_end)
         covered = mpvtv_mkv_sub_gap(in->d_thread, ds->sh->demuxer_id,
                                     now + ds->sh->seek_preroll);
@@ -1212,13 +1580,79 @@ static bool track_coverage(struct demux_queue *q, double now,
 
 static void resume_range_stream(struct demux_stream *ds)
 {
-    if (ds->retention && ds->queue->correct_pos) {
+    if (ds->retention && ds->queue->correct_pos && !ds->queue->track_capped) {
         ds->queue->track_resuming = true;
         ds->refreshing = false;
     } else {
         ds->refreshing = ds->selected;
     }
 }
+
+// Conservative cap update when an inactive or selected subtitle packet is
+// omitted: never claim coverage beyond the first omitted cue or any earlier
+// out-of-order omitted packet.
+static void handle_omitted_capped_packet(struct demux_stream *ds,
+                                         struct demux_packet *dp)
+{
+    struct demux_internal *in = ds->in;
+    struct demux_queue *q = ds->queue;
+    if (ds->type != STREAM_SUB)
+        return;
+    if (dp->pts == MP_NOPTS_VALUE) {
+        if (!ds->selected) {
+            discard_passive_track(q);
+        } else {
+            double play_ts = active_play_ts(in);
+            q->capped_ts = play_ts != MP_NOPTS_VALUE ? play_ts : 0;
+            mp_cond_signal(&in->wakeup);
+        }
+        return;
+    }
+    if (q->last_ts != MP_NOPTS_VALUE && dp->pts < q->last_ts)
+        q->max_sub_reorder = MPMAX(q->max_sub_reorder, q->last_ts - dp->pts);
+    if (q->capped_ts == MP_NOPTS_VALUE || dp->pts < q->capped_ts) {
+        q->capped_ts = dp->pts;
+        if (ds->selected)
+            mp_cond_signal(&in->wakeup);
+    }
+    double play_ts = active_play_ts(in);
+    if (!ds->selected && play_ts != MP_NOPTS_VALUE &&
+        q->capped_ts <= play_ts + 2.0 + q->max_sub_reorder)
+        discard_passive_track(q);
+}
+
+static void cap_or_discard_passive_packet(struct demux_stream *ds,
+                                          struct demux_packet *dp)
+{
+    struct demux_internal *in = ds->in;
+    struct demux_queue *q = ds->queue;
+    double play_ts = active_play_ts(in);
+    double cov_ts;
+    if (ds->type == STREAM_AUDIO) {
+        cov_ts = q->last_ts;
+        if (dp->pts != MP_NOPTS_VALUE && cov_ts != MP_NOPTS_VALUE)
+            cov_ts = MP_PTS_MIN(cov_ts, dp->pts);
+    } else {
+        // Untimed omitted subtitle has unknown timestamp: fail closed.
+        if (dp->pts == MP_NOPTS_VALUE) {
+            discard_passive_track(q);
+            return;
+        }
+        if (q->last_ts != MP_NOPTS_VALUE && dp->pts < q->last_ts)
+            q->max_sub_reorder = MPMAX(q->max_sub_reorder, q->last_ts - dp->pts);
+        cov_ts = in->demux_ts != MP_NOPTS_VALUE
+               ? MP_PTS_MIN(in->demux_ts, dp->pts) : dp->pts;
+    }
+    if (q->head && cov_ts != MP_NOPTS_VALUE &&
+        (play_ts == MP_NOPTS_VALUE ||
+         cov_ts > play_ts + 2.0 + q->max_sub_reorder)) {
+        q->track_capped = true;
+        q->capped_ts = cov_ts;
+    } else {
+        discard_passive_track(q);
+    }
+}
+/* MPVTV_TRACK_CACHE_HELPERS_END */
 
 """ + anchor)
     change("""    ds->eof = false;
@@ -1234,7 +1668,8 @@ static void resume_range_stream(struct demux_stream *ds)
             clear_queue(range->streams[ds->index]);""", """        if (!ds->selected && !ds->retention)
             clear_queue(range->streams[ds->index]);""")
     change("    ds_clear_reader_state(ds, true);", """    ds_clear_reader_state(ds, true);
-    trim_passive_track(ds);""")
+    if (ds->retention && !ds->selected)
+        in->trim_passive_pending = true;""")
 
     # Check selected tracks before the first destructive overlap search.
     change("    // Try to find a join point, where packets obviously overlap.", """    for (int n = 0; n < in->num_streams; n++) {
@@ -1285,6 +1720,7 @@ static void resume_range_stream(struct demux_stream *ds)
                     bool check = r != in->current_range ||
                         (q->ds->type == STREAM_SUB && q->ds->retention != KEEP_TEXT);
                     if (q->track_gap || q->sub_lost_end > pts ||
+                        !capped_covers_time(q, pts, 1.0) ||
                         (check && !track_coverage(q, pts, NULL))) {
                         usable = false;
                         break;
@@ -1304,22 +1740,58 @@ static void resume_range_stream(struct demux_stream *ds)
         }""")
 
     change("    // In case the cache was reduced in size.", """    // Apply live buffer reductions to idle tracks as well.
-    if (in->retained_tracks) {
-        for (int n = 0; n < in->num_streams; n++) {
-            struct demux_stream *ds = in->streams[n]->ds;
-            trim_passive_track(ds);
-        }
-    }
+    trim_passive_all(in);
 
     // In case the cache was reduced in size.""")
+    change("""    if (in->seeking) {
+        execute_seek(in);
+        return true;
+    }""", """    if (in->trim_passive_pending) {
+        in->trim_passive_pending = false;
+        trim_passive_all(in);
+    }
+    continue_capped_tracks(in);
+    if (in->seeking) {
+        execute_seek(in);
+        return true;
+    }""")
+    change("""        if (eof) {
+            for (int n = 0; n < in->num_streams; n++)
+                mark_stream_eof(in->streams[n]->ds);""", """        if (eof) {
+            for (int n = 0; n < in->num_streams; n++) {
+                struct demux_stream *ds = in->streams[n]->ds;
+                if (ds->selected && ds->queue->track_capped)
+                    continue;
+                mark_stream_eof(ds);
+            }""")
+    change("""    if (!in->reading && !in->eof) {
+        in->reading = true; // enable demuxer thread prefetching
+        mp_cond_signal(&in->wakeup);
+    }""", """    if (!in->reading && !in->eof) {
+        in->reading = true; // enable demuxer thread prefetching
+        mp_cond_signal(&in->wakeup);
+    }
+    if (ds->retention && ds->queue->track_capped && !ds->refreshing &&
+        !in->seeking && !in->back_demuxing) {
+        double cur = ds->type == STREAM_AUDIO && ds->base_ts != MP_NOPTS_VALUE
+                   ? ds->base_ts : active_play_ts(in);
+        if ((ds->type == STREAM_AUDIO && !ds->reader_head) ||
+            (cur != MP_NOPTS_VALUE && !capped_covers_time(ds->queue, cur, 5.0))) {
+            mp_cond_signal(&in->wakeup);
+        }
+    }""")
     # The MKV reader consults this under the lock for each block and also
     # when computing seek preroll. Do not change the latter or user seeks.
     change("    r = stream->ds->selected;", """    struct demux_stream *ds = stream->ds;
     // lavf also snapshots this in AVStream.discard until the next
     // selection change. A temporary gap must not disable later ranges.
+    // Keep capped subtitle tracks visible so any earlier out-of-order
+    // omitted cue tightens capped_ts or triggers conservative discard.
     bool lavf = ds->in->d_thread->desc == &demuxer_desc_lavf;
     r = ds->selected || (ds->retention && (lavf ||
-        (!ds->queue->track_gap && ds->in->seeking_in_progress == MP_NOPTS_VALUE)));""")
+        (!ds->queue->track_gap &&
+         (!ds->queue->track_capped || ds->type == STREAM_SUB) &&
+         ds->in->seeking_in_progress == MP_NOPTS_VALUE)));""")
     change("""        update_opts(demuxer);
 
         demux_update(demuxer, MP_NOPTS_VALUE);""", """        update_opts(demuxer);
@@ -1349,14 +1821,18 @@ static void resume_range_stream(struct demux_stream *ds)
                     continue;
                 if (sh->type == STREAM_AUDIO && audio > 1) {
                     ds->retention = KEEP_AUDIO;
+                    in->audio_tracks++;
                 } else if (sh->type == STREAM_SUB) {
-                    if (!strcmp(c, "hdmv_pgs_subtitle"))
+                    if (!strcmp(c, "hdmv_pgs_subtitle")) {
                         ds->retention = KEEP_PGS;
-                    else if (!strcmp(c, "dvb_subtitle"))
+                        in->bitmap_tracks++;
+                    } else if (!strcmp(c, "dvb_subtitle")) {
                         ds->retention = KEEP_DVB;
-                    else if (!strcmp(c, "dvd_subtitle") || !strcmp(c, "xsub"))
+                        in->bitmap_tracks++;
+                    } else if (!strcmp(c, "dvd_subtitle") || !strcmp(c, "xsub")) {
                         ds->retention = KEEP_DVD;
-                    else if (!strcmp(c, "subrip") || !strcmp(c, "ass") ||
+                        in->bitmap_tracks++;
+                    } else if (!strcmp(c, "subrip") || !strcmp(c, "ass") ||
                              !strcmp(c, "ssa") || !strcmp(c, "webvtt") ||
                              !strcmp(c, "webvtt-webm") || !strcmp(c, "mov_text") ||
                              !strcmp(c, "text")) {
@@ -1364,6 +1840,7 @@ static void resume_range_stream(struct demux_stream *ds)
                         in->text_tracks++;
                     } else {
                         ds->retention = KEEP_STATEFUL;
+                        in->bitmap_tracks++;
                     }
                 }
                 if (ds->retention)
@@ -1390,6 +1867,12 @@ static void resume_range_stream(struct demux_stream *ds)
         }
         ds->queue->track_resuming = false;
     }
+    if (ds->retention && ds->selected && ds->queue->track_capped &&
+        !ds->refreshing) {
+        handle_omitted_capped_packet(ds, dp);
+        talloc_free(dp);
+        return;
+    }
     if (ds->retention && !ds->selected) {
         struct demux_queue *q = ds->queue;
         size_t bytes = demux_packet_estimate_total_size(dp);
@@ -1397,12 +1880,22 @@ static void resume_range_stream(struct demux_stream *ds)
             talloc_free(dp);
             return;
         }
+        if (q->track_capped) {
+            handle_omitted_capped_packet(ds, dp);
+            talloc_free(dp);
+            return;
+        }
         // Matroska laces can omit timestamps after the first audio frame.
         bool untimed = dp->pts == MP_NOPTS_VALUE;
         if ((untimed && (!q->tail || ds->type != STREAM_AUDIO)) ||
             dp->pos < 0 || (q->tail && dp->pos <= q->last_pos) ||
-            !track_fits(q, bytes) || (!untimed && dp->pts < q->last_ts)) {
+            (ds->type == STREAM_AUDIO && !untimed && dp->pts < q->last_ts)) {
             discard_passive_track(q);
+            talloc_free(dp);
+            return;
+        }
+        if (!track_fits(q, bytes)) {
+            cap_or_discard_passive_packet(ds, dp);
             talloc_free(dp);
             return;
         }
@@ -1414,17 +1907,29 @@ static void resume_range_stream(struct demux_stream *ds)
         else
             q->head = dp;
         q->tail = dp;
-        if (!untimed)
-            q->last_ts = dp->pts;
+        if (!untimed) {
+            if (ds->type == STREAM_SUB && q->last_ts != MP_NOPTS_VALUE &&
+                dp->pts < q->last_ts)
+                q->max_sub_reorder = MPMAX(q->max_sub_reorder, q->last_ts - dp->pts);
+            q->last_ts = q->last_ts == MP_NOPTS_VALUE
+                       ? dp->pts : MPMAX(q->last_ts, dp->pts);
+        }
         q->last_pos = dp->pos;
         q->last_dts = dp->dts;
         q->correct_dts = false; // use validated byte positions on resume
         ds->global_correct_dts = false;
         adjust_seek_range_on_packet(ds, dp);
-        if (!track_fits(q, 0)) // index growth is charged to the same budget
-            discard_passive_track(q);
-        else
+        if (!track_fits(q, 0)) { // index growth is charged to the same budget
+            uint64_t total = 0;
+            uint64_t limit = passive_budget_info(q, 0, &total);
+            uint64_t own = track_bytes(q);
+            uint64_t others = total > own ? total - own : 0;
+            uint64_t avail = limit > others ? limit - others : 0;
+            if (!trim_passive_tail(q, avail, active_play_ts(in)))
+                discard_passive_track(q);
+        } else {
             prune_old_packets(in);
+        }
         return;
     }
 
@@ -1440,10 +1945,13 @@ static bool resume_cached_track(struct demux_stream *ds, double ref_pts)
 {
     struct demux_internal *in = ds->in;
     struct demux_queue *q = ds->queue;
-    if (!ds->retention || !track_fits(q, 0) ||
+    bool bof = q->range->is_bof || range_started_at_bof(q->range) ||
+               in->after_seek_to_start;
+    if (!ds->retention || !in->seekable_cache || in->back_demuxing ||
+        !in->max_bytes_bw || q->track_gap ||
         ((in->seeking || in->after_seek) && !q->track_resuming) ||
         (ds->eager && ds->type != STREAM_AUDIO) || ref_pts == MP_NOPTS_VALUE ||
-        q->range->seek_start == MP_NOPTS_VALUE)
+        (q->range->seek_start == MP_NOPTS_VALUE && (ds->type == STREAM_AUDIO || !bof)))
         return false;
 
     struct demux_packet *first;
@@ -1453,7 +1961,9 @@ static bool resume_cached_track(struct demux_stream *ds, double ref_pts)
         return false;
     ds->reader_head = first;
     ds->base_ts = first ? first->pts : MP_NOPTS_VALUE;
-    MP_VERBOSE(in, "using cached %s track %d\\n", audio ? "audio" : "subtitle", ds->index);
+    MP_VERBOSE(in, "using cached %s track %d%s\\n",
+               audio ? "audio" : "subtitle", ds->index,
+               q->track_capped ? " (capped)" : "");
     return true;
 }
 
@@ -1461,11 +1971,20 @@ static bool resume_cached_track(struct demux_stream *ds, double ref_pts)
     change("    if (in->back_demuxing)\n        ds->back_seek_pos = ref_pts;", """    if (resume_cached_track(ds, ref_pts))
         return;
     if (ds->retention)
-        MP_VERBOSE(in, "track %d cache miss (gap=%d, pruned=%d, seek=%d)\\n",
-                   ds->index, ds->queue->track_gap, ds->queue->sub_pruned, in->seeking);
+        MP_VERBOSE(in, "track %d cache miss (gap=%d, capped=%d, pruned=%d, seek=%d)\\n",
+                   ds->index, ds->queue->track_gap, ds->queue->track_capped,
+                   ds->queue->sub_pruned, in->seeking);
 
     if (in->back_demuxing)
         ds->back_seek_pos = ref_pts;""")
+    change("""        if (ds->selected)
+            refresh_track(in, stream, ref_pts);""", """        if (ds->selected) {
+            refresh_track(in, stream, ref_pts);
+            if (in->trim_passive_pending) {
+                in->trim_passive_pending = false;
+                trim_passive_all(in);
+            }
+        }""")
     return data
 
 

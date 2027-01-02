@@ -5,6 +5,7 @@
 import argparse
 import http.server
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import threading
@@ -163,10 +164,81 @@ def check_tracks(pipe, server, mode):
     intact()
 
 
+def overflow_fixture(root):
+    # 3 audio tracks (2 inactive) whose combined 180s passive queues exceed the
+    # 6.25 MiB default pool, plus out-of-order ASS cues across 2 subtitle tracks.
+    movie = root / "overflow.mkv"
+    ass_lines = [
+        "[Script Info]", "ScriptType: v4.00+", "PlayResX: 320", "PlayResY: 180", "",
+        "[V4+ Styles]",
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+        "Style: Default,Sans,16,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1",
+        "", "[Events]",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    ]
+    for n in range(1, 175):
+        t1 = f"0:{n//60:02d}:{n%60:02d}.50"
+        t1e = f"0:{(n+2)//60:02d}:{(n+2)%60:02d}.00"
+        t0 = f"0:{n//60:02d}:{n%60:02d}.10"
+        t0e = f"0:{(n+1)//60:02d}:{(n+1)%60:02d}.00"
+        ass_lines.append(f"Dialogue: 1,{t1},{t1e},Default,,0,0,0,,Sign {n}")
+        ass_lines.append(f"Dialogue: 0,{t0},{t0e},Default,,0,0,0,,Line {n}")
+    ooo = root / "ooo.ass"
+    ooo.write_text("\n".join(ass_lines) + "\n")
+    subprocess.run([
+        "ffmpeg", "-v", "error",
+        "-f", "lavfi", "-i", "testsrc2=s=320x180:r=24:d=180",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=180",
+        "-f", "lavfi", "-i", "sine=frequency=660:sample_rate=48000:duration=180",
+        "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=48000:duration=180",
+        "-i", str(ooo),
+        "-map", "0:v", "-map", "1:a", "-map", "2:a", "-map", "3:a", "-map", "4:s", "-map", "4:s",
+        "-c:v", "libx264", "-threads", "1", "-preset", "ultrafast", "-g", "24", "-b:v", "450k",
+        "-c:a:0", "aac", "-b:a:0", "128k",
+        "-c:a:1", "aac", "-b:a:1", "128k",
+        "-c:a:2", "ac3", "-b:a:2", "192k",
+        "-c:s", "copy", "-cluster_time_limit", "1000", movie,
+    ], check=True)
+    return movie
+
+
+def check_overflow(pipe, server, mode):
+    command, get, buffered = controls(pipe)
+    wait_for(lambda: (get("demuxer-cache-state") or {}).get("eof"), "full read", 90)
+    requests = len(server.offsets)
+    # 1->2->3->1 audio switches and out-of-order ASS switch must all hit cached prefixes.
+    for aid, codec in [(2, "aac"), (3, "ac3"), (1, "aac"), (2, "aac")]:
+        before = get("time-pos")
+        command("set_property", "aid", aid)
+        wait_for(lambda: get("aid") == aid and get("audio-codec-name") == codec
+                 and get("time-pos") > before + 0.4,
+                 f"cached overflow audio {aid}")
+        assert len(server.offsets) == requests, (mode, aid, server.offsets)
+        assert not get("paused-for-cache"), (mode, aid)
+    command("set_property", "sid", 2)
+    wait_for(lambda: get("sid") == 2 and (get("sub-text") or ""), "cached out-of-order ASS")
+    assert len(server.offsets) == requests, (mode, "sub", server.offsets)
+    if mode == "capped-continue":
+        # A fixed seek can jump over the retained prefix and silently test a
+        # normal seek instead. Play through the actual boundary reported by mpv.
+        log = server.movie.with_suffix(".log")
+        pattern = re.compile(r"continuing capped audio track 2 .*?\(cap=([0-9.]+)\)")
+        command("set_property", "speed", 2)
+        wait_for(lambda: pattern.search(log.read_text(errors="replace")),
+                 "automatic continuation on audio 2", 85)
+        boundary = float(pattern.search(log.read_text(errors="replace"))[1])
+        wait_for(lambda: get("time-pos") > boundary + 3 and not get("paused-for-cache")
+                 and get("aid") == 2 and get("audio-codec-name") == "aac"
+                 and get("avsync") is not None and abs(get("avsync")) < 0.1,
+                 "synchronized playback beyond retained audio", 20)
+        assert len(server.offsets) > requests, (mode, server.offsets)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mpv", type=Path)
-    modes = ("bitmap-ram", "bitmap-disk", "audio-limited", "join-ram", "mp4-ram", "budget-audio", "budget-pgs")
+    modes = ("bitmap-ram", "bitmap-disk", "audio-limited", "join-ram", "mp4-ram",
+             "budget-audio", "budget-pgs", "overflow-audio", "capped-continue")
     parser.add_argument("--mode", action="append", choices=modes)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as temp:
@@ -176,7 +248,9 @@ def main():
             threading.Thread(target=server.serve_forever, daemon=True).start()
             try:
                 for mp4 in (False, True):
-                    cases = [m for m in args.mode or modes if not m.startswith("budget-") and m.startswith("mp4") == mp4]
+                    cases = [m for m in args.mode or modes
+                             if not m.startswith(("budget-", "overflow-", "capped-"))
+                             and m.startswith("mp4") == mp4]
                     if cases:
                         server.movie = fixture(root, mp4)
                     for mode in cases:
@@ -185,6 +259,13 @@ def main():
                     if mode.startswith("budget-"):
                         server.movie = budget_fixture(root, mode == "budget-pgs")
                         run(args.mpv.resolve(), root, server, mode, check_budget)
+                overflow_modes = [m for m in args.mode or modes
+                                  if m.startswith(("overflow-", "capped-"))]
+                if overflow_modes:
+                    server.movie = overflow_fixture(root)
+                    for mode in overflow_modes:
+                        extra = (f"--log-file={server.movie.with_suffix('.log')}",) if mode == "capped-continue" else ()
+                        run(args.mpv.resolve(), root, server, mode, check_overflow, extra_args=extra)
             finally:
                 server.shutdown()
 

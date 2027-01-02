@@ -42,6 +42,7 @@ suites=(
   tests/native-clock/run.sh
   tests/native-overlay/run.sh
   tests/native-region-host/run.sh
+  tests/native-track-cache/run.sh
   tests/network-online-host/run.sh
   tests/pgs/run.sh
   tests/playback-state-host/run.sh

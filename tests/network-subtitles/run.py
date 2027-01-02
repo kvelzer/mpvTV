@@ -273,7 +273,7 @@ def exercise(pipe, server, mode):
              and not get("sub-text") and buffered() > 4, "playback after rewind", 3)
 
 
-def run(player, root, server, mode, check=exercise):
+def run(player, root, server, mode, check=exercise, *, extra_args=()):
     path = root / f"{mode}.sock"
     fallback = mode in ("limited", "missing-ram", "audio-limited")
     args = [
@@ -286,6 +286,7 @@ def run(player, root, server, mode, check=exercise):
         "--demuxer-max-back-bytes=" + ("16KiB" if fallback else "10MiB"),
         "--cache-on-disk=" + ("yes" if mode.endswith("disk") else "no"),
         f"--demuxer-cache-dir={root}", f"--input-ipc-server={path}",
+        *extra_args,
         f"http://127.0.0.1:{server.server_port}/{server.movie.name}",
     ]
     with subprocess.Popen(args) as proc:
