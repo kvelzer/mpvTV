@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 kvelzer and contributors
 
+import io.github.kvelzer.mpvtv.core.BorrowedDescriptorRegistry;
 import io.github.kvelzer.mpvtv.core.BufferPolicy;
 import io.github.kvelzer.mpvtv.core.CacheStateTracker;
 import io.github.kvelzer.mpvtv.core.ObservedPlaybackState;
 import io.github.kvelzer.mpvtv.core.PlaybackEventState;
+import io.github.kvelzer.mpvtv.core.PlaybackServicePolicy;
 import io.github.kvelzer.mpvtv.core.SeekTarget;
+import java.io.Closeable;
+import java.util.ArrayList;
 
 import java.util.Arrays;
 import java.util.Collections;
@@ -530,6 +534,281 @@ public final class PlaybackStateHostTest {
     }
   }
 
+  private static void testPlaybackServicePolicyAndCadences() {
+    // 1. NotificationKey deduplication across every field
+    int q1 = PlaybackServicePolicy.queueSignature(Arrays.asList("file:///a.mkv", "file:///b.mkv"));
+    int q2 = PlaybackServicePolicy.queueSignature(Arrays.asList("file:///b.mkv", "file:///a.mkv"));
+    check(q1 != q2, "Queue signature is order-sensitive");
+    check(PlaybackServicePolicy.queueSignature(Collections.<String>emptyList()) == 0,
+        "Empty queue signature is zero");
+
+    PlaybackServicePolicy.NotificationKey base = new PlaybackServicePolicy.NotificationKey(
+        100, "http://host/v.mkv", "HW", "Movie", "Playing", true, false, true, true, false, q1);
+    PlaybackServicePolicy.NotificationKey same = new PlaybackServicePolicy.NotificationKey(
+        100, "http://host/v.mkv", "HW", "Movie", "Playing", true, false, true, true, false, q1);
+    check(base.equals(same) && base.hashCode() == same.hashCode(), "Identical NotificationKeys match");
+    check(!base.equals(new PlaybackServicePolicy.NotificationKey(
+        101, "http://host/v.mkv", "HW", "Movie", "Playing", true, false, true, true, false, q1)),
+        "Different sessionIdentity invalidates NotificationKey");
+    check(!base.equals(new PlaybackServicePolicy.NotificationKey(
+        100, "http://host/v.mkv", "HW", "Movie", "Paused", false, false, true, false, false, q1)),
+        "Play->Pause invalidates NotificationKey");
+    check(!base.equals(new PlaybackServicePolicy.NotificationKey(
+        100, "http://host/v.mkv", "HW", "Movie", "Playing", true, false, true, true, false, q2)),
+        "Reordered queue invalidates NotificationKey");
+
+    // 2. MetadataKey deduplication
+    PlaybackServicePolicy.MetadataKey m1 = new PlaybackServicePolicy.MetadataKey("Movie", 3_600_000L);
+    PlaybackServicePolicy.MetadataKey m2 = new PlaybackServicePolicy.MetadataKey("Movie", 3_600_000L);
+    PlaybackServicePolicy.MetadataKey m3 = new PlaybackServicePolicy.MetadataKey("Movie", 3_601_000L);
+    check(m1.equals(m2) && m1.hashCode() == m2.hashCode() && !m1.equals(m3),
+        "MetadataKey deduplicates identical title+duration and catches changes");
+
+    // 3. MediaSession PlaybackState extrapolation & drift detection
+    long acts = 0xFFL;
+    int PLAYING = PlaybackServicePolicy.STATE_PLAYING;
+    int PAUSED = 2;
+    check(PlaybackServicePolicy.shouldUpdatePlaybackState(
+        false, 0, 0, 0, 1.0f, 0, PLAYING, acts, 10_000L, 1.0f, 1000L, false),
+        "First PlaybackState always pushes");
+    check(!PlaybackServicePolicy.shouldUpdatePlaybackState(
+        true, PLAYING, acts, 10_000L, 1.0f, 1000L, PLAYING, acts, 12_050L, 1.0f, 3000L, false),
+        "Steady 1.0x playback matching extrapolation skips redundant Binder IPC");
+    check(!PlaybackServicePolicy.shouldUpdatePlaybackState(
+        true, PLAYING, acts, 10_000L, 1.5f, 1000L, PLAYING, acts, 13_000L, 1.5f, 3000L, false),
+        "Steady 1.5x playback matching extrapolation skips redundant Binder IPC");
+    check(PlaybackServicePolicy.shouldUpdatePlaybackState(
+        true, PLAYING, acts, 10_000L, 1.0f, 1000L, PLAYING, acts, 22_000L, 1.0f, 3000L, false),
+        "Seek while playing (>1500ms drift) triggers PlaybackState update");
+    check(!PlaybackServicePolicy.shouldUpdatePlaybackState(
+        true, PAUSED, acts, 22_000L, 1.0f, 3000L, PAUSED, acts, 22_000L, 1.0f, 60_000L, false),
+        "Paused unchanged skips all PlaybackState Binder IPCs");
+    check(PlaybackServicePolicy.shouldUpdatePlaybackState(
+        true, PAUSED, acts, 22_000L, 1.0f, 3000L, PAUSED, acts, 32_000L, 1.0f, 5000L, false),
+        "Paused seek (>500ms) triggers PlaybackState update");
+    check(PlaybackServicePolicy.shouldUpdatePlaybackState(
+        true, PLAYING, acts, 10_000L, 1.0f, 1000L, PLAYING, acts, 11_000L, 2.0f, 2000L, false),
+        "Speed change triggers PlaybackState update");
+    check(PlaybackServicePolicy.shouldUpdatePlaybackState(
+        true, PLAYING, acts, 10_000L, 1.0f, 1000L, PAUSED, acts, 11_000L, 1.0f, 2000L, false),
+        "State transition triggers PlaybackState update");
+
+    // 4. Periodic save throttle: zero flash writes when paused unchanged, 5s throttle when playing
+    check(PlaybackServicePolicy.shouldSavePeriodic(
+        false, null, 0L, 0L, "file:///a.mkv", 5000L, true, 1000L),
+        "First periodic save proceeds");
+    check(!PlaybackServicePolicy.shouldSavePeriodic(
+        true, "file:///a.mkv", 5000L, 1000L, "file:///a.mkv", 5000L, false, 300_000L),
+        "Paused unchanged position skips flash write indefinitely");
+    check(PlaybackServicePolicy.shouldSavePeriodic(
+        true, "file:///a.mkv", 5000L, 1000L, "file:///a.mkv", 15_000L, false, 2000L),
+        "Paused seek (>=500ms) saves once");
+    check(!PlaybackServicePolicy.shouldSavePeriodic(
+        true, "file:///a.mkv", 5000L, 1000L, "file:///a.mkv", 8000L, true, 4000L),
+        "Active playing <5s throttles periodic flash write");
+    check(PlaybackServicePolicy.shouldSavePeriodic(
+        true, "file:///a.mkv", 5000L, 1000L, "file:///a.mkv", 10_000L, true, 6000L),
+        "Active playing >=5s with >=1s progress triggers periodic save");
+    check(PlaybackServicePolicy.shouldSavePeriodic(
+        true, "file:///a.mkv", 5000L, 1000L, "file:///b.mkv", 5000L, false, 2000L),
+        "URI change triggers periodic save");
+
+    // 5. Adaptive service/player/cache cadences
+    check(PlaybackServicePolicy.nextServiceUpdateDelayMs(false, true, false, false, false, false) == 1000L,
+        "Background service keeps 1s cadence");
+    check(PlaybackServicePolicy.nextServiceUpdateDelayMs(true, true, false, false, false, false) == 2000L,
+        "Foreground playing service uses 2s cadence");
+    check(PlaybackServicePolicy.nextServiceUpdateDelayMs(true, false, false, false, false, false) == 5000L,
+        "Foreground paused service backs off to 5s cadence");
+    check(PlaybackServicePolicy.nextServiceUpdateDelayMs(true, false, false, false, false, true) == 1000L,
+        "Active sleep timer keeps 1s cadence");
+
+    check(PlaybackServicePolicy.nextPlayerTickDelayMs(false, false, false, false, false, false, false, false) == 30L,
+        "Startup tick stays 30ms");
+    check(PlaybackServicePolicy.nextPlayerTickDelayMs(true, true, false, false, false, false, false, false) == 200L,
+        "Playing tick stays 200ms");
+    check(PlaybackServicePolicy.nextPlayerTickDelayMs(true, false, false, true, false, false, false, false) == 200L,
+        "Paused with visible controls stays 200ms");
+    check(PlaybackServicePolicy.nextPlayerTickDelayMs(true, false, false, false, false, false, false, false) == 1000L,
+        "Paused with hidden controls backs off to 1000ms");
+    check(PlaybackServicePolicy.nextPlayerTickDelayMs(true, false, false, true, true, false, false, false) == 1000L,
+        "Paused in PiP backs off to 1000ms even if controls flag was true");
+    check(PlaybackServicePolicy.nextPlayerTickDelayMs(true, false, false, false, false, true, false, false) == 200L,
+        "Pending seek keeps 200ms tick");
+
+    check(PlaybackServicePolicy.networkCacheSampleIntervalMs(true, false, false, false, 0L, false) == 1000L,
+        "Visible controls keep 1s cache sampling");
+    check(PlaybackServicePolicy.networkCacheSampleIntervalMs(true, true, false, false, 0L, false) == 0L,
+        "Paused PiP with 0 speed and RAM cache stops waking cache sampler");
+    check(PlaybackServicePolicy.networkCacheSampleIntervalMs(false, false, false, true, 0L, false) == 5000L,
+        "Hidden playing network stream samples at 5s to keep seekableRanges fresh");
+    check(PlaybackServicePolicy.networkCacheSampleIntervalMs(false, false, false, false, 500_000L, false) == 0L,
+        "Paused hidden stream skips UI-driven cache sampling even if libmpv retains stale cache-speed");
+    check(PlaybackServicePolicy.networkCacheSampleIntervalMs(false, false, false, false, 0L, false) == 0L,
+        "Paused idle RAM-cached stream skips cache sampling completely");
+    check(PlaybackServicePolicy.networkCacheSampleIntervalMs(false, false, false, false, 0L, true) == 0L,
+        "Paused hidden disk-cached stream relies on MpvEngine disk monitor without redundant UI sampling");
+  }
+
+  private static void testCacheStateTrackerIdleThreadExpiryAndRespawn() throws Exception {
+    CacheStateTracker tracker = new CacheStateTracker(60L);
+    try {
+      check(tracker.activeWorkerPoolSize() == 0, "Zero sampler threads before first network request");
+      final CountDownLatch firstDone = new CountDownLatch(1);
+      final java.util.concurrent.atomic.AtomicReference<String> threadName =
+          new java.util.concurrent.atomic.AtomicReference<>();
+      check(tracker.requestRefreshAsync(1000L, 500L, new Runnable() {
+        @Override public void run() {
+          threadName.set(Thread.currentThread().getName());
+          firstDone.countDown();
+        }
+      }), "Initial async refresh scheduled");
+      check(firstDone.await(2, TimeUnit.SECONDS), "Initial async refresh executed");
+      check("mpvtv-cache-sampler".equals(threadName.get()), "Sampler runs on named daemon thread");
+
+      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+      while (tracker.activeWorkerPoolSize() > 0 && System.nanoTime() < deadline) {
+        Thread.sleep(20);
+      }
+      check(tracker.activeWorkerPoolSize() == 0,
+          "Idle cache sampler thread expired cleanly without requiring close()");
+
+      // Start periodic monitor, then stopPeriodic(), and verify removeOnCancelPolicy allows expiry!
+      final CountDownLatch tickRan = new CountDownLatch(1);
+      tracker.startPeriodic(20L, new CacheStateTracker.PeriodicCallback() {
+        @Override public boolean onTick() {
+          tickRan.countDown();
+          return true;
+        }
+      });
+      check(tickRan.await(2, TimeUnit.SECONDS), "Re-spawned periodic monitor executed");
+      tracker.stopPeriodic();
+      deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+      while (tracker.activeWorkerPoolSize() > 0 && System.nanoTime() < deadline) {
+        Thread.sleep(20);
+      }
+      check(tracker.activeWorkerPoolSize() == 0,
+          "After stopPeriodic(), cancelled future is purged and sampler thread expires back to 0");
+    } finally {
+      tracker.close();
+    }
+  }
+
+  private static final class TrackedFd implements Closeable {
+    final int id;
+    int closeCount;
+    TrackedFd(int id) { this.id = id; }
+    @Override public void close() { closeCount++; }
+  }
+
+  private static void testBorrowedDescriptorRegistryLifecycleProof() {
+    // 1. Barrier formula checks (loadfile.c terminate_playback ordering)
+    check(BorrowedDescriptorRegistry.computeSafeReclaimBeforeEntryId("fd://40", 0L, 0L, 0L) == 0L,
+        "While old removed entry still drains (path!=null, playingId==0), barrier fails closed (0)");
+    check(BorrowedDescriptorRegistry.computeSafeReclaimBeforeEntryId("fd://40", 0L, 1L, 2L) == 0L,
+        "While old entry still drains with next queued (path!=null, playingId==0), barrier fails closed (0)");
+    check(BorrowedDescriptorRegistry.computeSafeReclaimBeforeEntryId(null, 0L, -1L, 0L) == 0L,
+        "Unavailable playlist/count (-1) fails closed (0)");
+    check(BorrowedDescriptorRegistry.computeSafeReclaimBeforeEntryId("fd://41", 2L, 1L, 2L) == 2L,
+        "Once entry 2 is playing (playingId==2), all retired entries < 2 are provably torn down");
+    check(BorrowedDescriptorRegistry.computeSafeReclaimBeforeEntryId(null, 0L, 0L, 0L) == Long.MAX_VALUE,
+        "Once path==null and playlistCount==0 (truly idle after stop), all retired entries are safe");
+    check(BorrowedDescriptorRegistry.computeSafeReclaimBeforeEntryId(null, 0L, 1L, 3L) == 3L,
+        "In idle gap before queued entry 3 starts (path==null, firstQueued==3), entries < 3 are safe");
+
+    // 2. stopPlayback() retires without eager close; release() closes strictly after nativeDestroy()
+    BorrowedDescriptorRegistry<TrackedFd> reg = new BorrowedDescriptorRegistry<>();
+    TrackedFd pipe1 = new TrackedFd(40);
+    TrackedFd sub1 = new TrackedFd(41);
+    reg.beginActiveEntry(10L, 1L, pipe1);
+    reg.attachToActive(sub1);
+    check(reg.activeCount() == 2 && reg.soleActive() == null, "Main + sub descriptors tracked under entry 1");
+
+    reg.retireActive();
+    check(reg.activeCount() == 0 && reg.retiredCount() == 2, "stopPlayback retires without eager close");
+    check(pipe1.closeCount == 0 && sub1.closeCount == 0,
+        "Borrowed fd:// descriptors stay open while cmd_stop PT_STOP drains asynchronously");
+    // Simulate still-draining mpv core (path != null, playingId == 0)
+    check(reg.reclaimSafe(BorrowedDescriptorRegistry.computeSafeReclaimBeforeEntryId("fd://40", 0L, 0L, 0L)) == 0,
+        "Reclaim while draining closes 0 FDs");
+    check(pipe1.closeCount == 0 && sub1.closeCount == 0, "Still open while draining");
+
+    // 3. Same-engine replacement (entry 2 starts -> entry 1 reclaimed; entry 2 stays open)
+    TrackedFd pipe2 = new TrackedFd(42);
+    reg.beginActiveEntry(11L, 2L, pipe2);
+    check(reg.soleActive() == pipe2, "soleActive returns single active descriptor for inspectionFile()");
+    check(reg.reclaimSafe(BorrowedDescriptorRegistry.computeSafeReclaimBeforeEntryId("fd://42", 2L, 1L, 2L)) == 2,
+        "Advancing to playing entry 2 reclaims entry 1 main + sub FDs");
+    check(pipe1.closeCount == 1 && sub1.closeCount == 1 && pipe2.closeCount == 0,
+        "Entry 1 FDs closed exactly once; entry 2 FD remains open");
+
+    // 4. Epoch-fenced async EOF/error retirement never touches a newer concurrent open()
+    reg.retireActiveIfEpoch(10L);
+    check(reg.activeCount() == 1 && pipe2.closeCount == 0,
+        "Stale epoch EOF/error cannot retire newer entry 2");
+    reg.retireActiveIfEpoch(11L);
+    check(reg.activeCount() == 0 && reg.retiredCount() == 1 && pipe2.closeCount == 0,
+        "Matching epoch EOF/error retires entry 2 cleanly");
+    check(reg.reclaimSafe(BorrowedDescriptorRegistry.computeSafeReclaimBeforeEntryId(null, 0L, 0L, 0L)) == 1,
+        "Post-EOF idle barrier closes failed/finished entry 2 FD");
+    check(pipe2.closeCount == 1 && reg.retiredCount() == 0, "Entry 2 FD closed once");
+
+    // 5. Repeated 50 same-engine content-pipe replacements stay strictly O(1) bounded
+    List<TrackedFd> created = new ArrayList<>();
+    for (int i = 0; i < 50; i++) {
+      long entryId = 100L + i;
+      reg.retireActive();
+      TrackedFd fd = new TrackedFd(100 + i);
+      created.add(fd);
+      reg.beginActiveEntry(20L + i, entryId, fd);
+      reg.reclaimSafe(BorrowedDescriptorRegistry.computeSafeReclaimBeforeEntryId(
+          "fd://" + fd.id, entryId, 1L, entryId));
+      check(reg.activeCount() == 1 && reg.retiredCount() == 0,
+          "Same-engine replacement stays O(1) bounded at step " + i);
+    }
+    for (int i = 0; i < 49; i++) {
+      check(created.get(i).closeCount == 1, "Replaced pipe " + i + " closed exactly once");
+    }
+    check(created.get(49).closeCount == 0, "Current active pipe still open");
+
+    // 6. Unreadable entryId (0) falls back fail-closed to Long.MAX_VALUE until closeAllAfterDestroy()
+    reg.retireActive();
+    TrackedFd unknownOwner = new TrackedFd(999);
+    reg.beginActiveEntry(99L, 0L, unknownOwner);
+    reg.retireActive();
+    check(reg.reclaimSafe(500L) == 1 && created.get(49).closeCount == 1 && unknownOwner.closeCount == 0,
+        "Known entry 149 (<500) reclaimed while unreadable entryId fails closed (not reclaimed by entry barrier)");
+    check(reg.closeAllAfterDestroy() == 1 && unknownOwner.closeCount == 1,
+        "closeAllAfterDestroy() closes remaining fail-closed descriptors strictly after nativeDestroy()");
+    check(reg.closeAllAfterDestroy() == 0 && unknownOwner.closeCount == 1,
+        "Second closeAllAfterDestroy() is a safe no-op (zero double-close)");
+  }
+
+  private static void testPausedSettingsDebounceAndZeroCopyQueueSignature() {
+    // 1. Debounced settings checkpoint policy
+    long fpA = 111L, fpB = 222L, fpC = 333L;
+    check(PlaybackServicePolicy.settingsSaveActionMs(false, 0L, fpA, 1000L, 1000L) < 0L,
+        "Unsaved session persists immediately");
+    check(PlaybackServicePolicy.settingsSaveActionMs(true, fpA, fpA, 1000L, 900_000L) == 0L,
+        "Unchanged paused settings return 0L (zero flash writes)");
+    // Simulate 20 rapid slider steps every 50 ms: every step resets lastDirtyChange -> >0L (no write!)
+    long t = 5000L;
+    for (int step = 0; step < 20; step++) {
+      long action = PlaybackServicePolicy.settingsSaveActionMs(true, fpA, fpB + step, t, t + 40L);
+      check(action > 0L && action <= PlaybackServicePolicy.SETTINGS_SAVE_DEBOUNCE_MS,
+          "Slider step " + step + " coalesced (zero immediate flash write)");
+      t += 50L;
+    }
+    // 1000 ms after last slider step -> returns -1L (single durable checkpoint!)
+    check(PlaybackServicePolicy.settingsSaveActionMs(true, fpA, fpC, t, t + 999L) == 1L,
+        "1ms before debounce window stays coalesced");
+    check(PlaybackServicePolicy.settingsSaveActionMs(true, fpA, fpC, t, t + 1000L) < 0L,
+        "At debounce expiry triggers single async checkpoint");
+    // Once saved (savedFp == fpC) -> 0L again
+    check(PlaybackServicePolicy.settingsSaveActionMs(true, fpC, fpC, t, t + 60_000L) == 0L,
+        "After checkpoint, unchanged paused state returns to 0 writes");
+  }
+
   public static void main(String[] args) throws Exception {
     testObservedStateParity();
     testRealVsDisplayedSeekPosition();
@@ -540,6 +819,10 @@ public final class PlaybackStateHostTest {
     testPeriodicMonitorReplacementIsolation();
     testSingleFlightCoalescingStaleRejectionAndTeardown();
     testPlaybackEventStateSplitLocking();
+    testPlaybackServicePolicyAndCadences();
+    testCacheStateTrackerIdleThreadExpiryAndRespawn();
+    testBorrowedDescriptorRegistryLifecycleProof();
+    testPausedSettingsDebounceAndZeroCopyQueueSignature();
     System.out.println("PlaybackStateHostTest PASS (" + passed + " checks)");
   }
 }

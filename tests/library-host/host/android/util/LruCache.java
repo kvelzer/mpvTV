@@ -39,11 +39,15 @@ public class LruCache<K, V> {
         size = 0;
     }
 
+    public final synchronized int maxSize() { return maxSize; }
+
+    public final synchronized int size() { return size; }
+
     public final synchronized Map<K, V> snapshot() {
         return new LinkedHashMap<>(map);
     }
 
-    private void trimToSize(int limit) {
+    public synchronized void trimToSize(int limit) {
         while (size > limit && !map.isEmpty()) {
             Map.Entry<K, V> eldest = map.entrySet().iterator().next();
             map.remove(eldest.getKey());

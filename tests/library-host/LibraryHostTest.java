@@ -792,6 +792,109 @@ public final class LibraryHostTest {
         }
     }
 
+    private static void testThumbnailOffUiCancelTrimMemoryAndStoreClearCache() throws Exception {
+        HostContext ctx = new HostContext();
+
+        // 1. Slow/blocking ContentProvider OnCancelListener must NOT block caller thread of token.cancel()!
+        CountDownLatch inLoad = new CountDownLatch(1);
+        CountDownLatch cancelEntered = new CountDownLatch(1);
+        CountDownLatch releaseCancel = new CountDownLatch(1);
+        CountDownLatch cancelFinished = new CountDownLatch(1);
+        AtomicReference<String> cancelThreadName = new AtomicReference<>();
+
+        ctx.setHostContentResolver(new ContentResolver() {
+            @Override public Bitmap loadThumbnail(Uri uri, Size size, CancellationSignal signal) throws IOException {
+                signal.setOnCancelListener(() -> {
+                    cancelThreadName.set(Thread.currentThread().getName());
+                    cancelEntered.countDown();
+                    try { releaseCancel.await(3, TimeUnit.SECONDS); } catch (InterruptedException ignored) { }
+                    cancelFinished.countDown();
+                });
+                inLoad.countDown();
+                try { cancelFinished.await(3, TimeUnit.SECONDS); } catch (InterruptedException ignored) { }
+                throw new IOException("cancelled");
+            }
+        });
+        ThumbnailRepository repo = new ThumbnailRepository(ctx, null, null, 60L);
+        check(repo.cancelWorkerPoolSize() == 0, "Cancel helper thread is lazy (0 before first signal cancel)");
+        MediaItem contentItem = new MediaItem(Uri.parse("content://media/external/video/media/77"),
+            "slow_provider.mp4", "video/mp4", "/m", 100, 100, 0, 0, 0, null);
+        Cancellation tok = new Cancellation();
+        repo.request(contentItem, 96, 56, tok, bmp -> { });
+        check(inLoad.await(3, TimeUnit.SECONDS), "Entered ContentResolver.loadThumbnail");
+
+        long t0 = System.nanoTime();
+        tok.cancel();
+        long cancelCallerMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
+        check(cancelCallerMs < 200L,
+            "token.cancel() returned immediately without blocking on slow provider listener: " + cancelCallerMs + "ms");
+        check(cancelEntered.await(2, TimeUnit.SECONDS), "Slow cancel listener invoked asynchronously");
+        check("media-thumb-cancel".equals(cancelThreadName.get()),
+            "CancellationSignal.cancel() ran on dedicated media-thumb-cancel daemon, got " + cancelThreadName.get());
+        releaseCancel.countDown();
+        check(cancelFinished.await(2, TimeUnit.SECONDS), "Async cancel finished cleanly");
+
+        long expiryDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+        while (repo.cancelWorkerPoolSize() > 0 && System.nanoTime() < expiryDeadline) {
+            Thread.sleep(20);
+        }
+        check(repo.cancelWorkerPoolSize() == 0, "media-thumb-cancel worker expired cleanly when idle");
+
+        // 2. Graduated onTrimMemory: RUNNING_LOW clears both bitmap cache and failure cache
+        AtomicInteger failCount = new AtomicInteger(0);
+        ThumbnailRepository trimRepo = new ThumbnailRepository(ctx, (item, w, h) -> {
+            if (item.name.startsWith("fail")) {
+                failCount.incrementAndGet();
+                return null;
+            }
+            return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+        }, null);
+        MediaItem okItem = new MediaItem(Uri.parse("file:///m/ok.mp4"), "ok.mp4", "video/mp4",
+            "/m", 100, 100, 0, 0, 0, null);
+        MediaItem failItem = new MediaItem(Uri.parse("file:///m/fail.mp4"), "fail.mp4", "video/mp4",
+            "/m", 100, 100, 0, 0, 0, null);
+        CountDownLatch okLatch = new CountDownLatch(1), failLatch = new CountDownLatch(1);
+        trimRepo.request(okItem, 96, 56, new Cancellation(), bmp -> okLatch.countDown());
+        trimRepo.request(failItem, 96, 56, new Cancellation(), bmp -> failLatch.countDown());
+        check(okLatch.await(3, TimeUnit.SECONDS) && failLatch.await(3, TimeUnit.SECONDS), "Trim fixtures populated");
+        check(trimRepo.getCached(okItem, 96, 56) != null && failCount.get() == 1, "Initial cache+failure populated");
+
+        // RUNNING_MODERATE (5) keeps small item below half maxSize
+        trimRepo.onTrimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE);
+        check(trimRepo.getCached(okItem, 96, 56) != null, "RUNNING_MODERATE trims to half without wiping small cache");
+
+        // RUNNING_LOW (10) clears both bitmap cache and failure cache
+        trimRepo.onTrimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW);
+        check(trimRepo.getCached(okItem, 96, 56) == null, "RUNNING_LOW evicted cached bitmap");
+        CountDownLatch retryFail = new CountDownLatch(1);
+        trimRepo.request(failItem, 96, 56, new Cancellation(), bmp -> retryFail.countDown());
+        check(retryFail.await(3, TimeUnit.SECONDS) && failCount.get() == 2,
+            "RUNNING_LOW also cleared failure cache so failed item can retry");
+
+        // 3. MetadataRepository onTrimMemory + PlaybackStateStore.clearCache()
+        AtomicInteger metaReads = new AtomicInteger(0);
+        MetadataRepository metaRepo = new MetadataRepository(ctx, item -> {
+            metaReads.incrementAndGet();
+            return new MediaItem(item.uri, item.name, item.mimeType, item.parent,
+                item.size, item.modifiedMs, 60_000L, 1920, 1080, 24f, item.file);
+        });
+        CountDownLatch m1 = new CountDownLatch(1);
+        metaRepo.request(okItem, new Cancellation(), v -> m1.countDown());
+        check(m1.await(3, TimeUnit.SECONDS) && metaReads.get() == 1, "Metadata cached");
+        metaRepo.onTrimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW);
+        CountDownLatch m2 = new CountDownLatch(1);
+        metaRepo.request(okItem, new Cancellation(), v -> m2.countDown());
+        check(m2.await(3, TimeUnit.SECONDS) && metaReads.get() == 2, "MetadataRepository RUNNING_LOW evicted cache");
+
+        PlaybackStateStore store = new PlaybackStateStore(ctx);
+        store.markWatched(okItem.uri, true, false);
+        PlaybackStateStore.MarkerState before = store.readMarkerState(okItem.uri);
+        store.clearCache();
+        PlaybackStateStore.MarkerState after = store.readMarkerState(okItem.uri);
+        check(before.watched && after.watched && before.lastWatchMs == after.lastWatchMs,
+            "PlaybackStateStore.clearCache() drops RAM cache without mutating persisted markers");
+    }
+
     public static void main(String[] args) throws Exception {
         testLibraryPlannerExactEquivalence();
         testPlaybackStateStoreMarkersAndCacheInvalidation();
@@ -801,6 +904,7 @@ public final class LibraryHostTest {
         testDiscoveryFaultIsolatedBrokenRootAndExclusion();
         testMetadataAndThumbnailCancellationAndNonBlockingCallbacks();
         testThumbnailDeferredSkipRetryAndDetachedSignalCancel();
+        testThumbnailOffUiCancelTrimMemoryAndStoreClearCache();
         System.out.println("LibraryHostTest PASS (" + passed + " checks)");
     }
 }

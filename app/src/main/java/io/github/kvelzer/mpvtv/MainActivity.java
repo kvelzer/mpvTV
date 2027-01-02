@@ -34,14 +34,30 @@ import java.text.DateFormat;
 import java.util.*;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /** Library UI; storage and decoder work is bounded and runs outside the main thread. */
 public final class MainActivity extends Activity {
     private static final int PICK_MEDIA=10, PICK_ROOT=11, PICK_COPY=12, PICK_MOVE=13, PICK_FOLDER_COPY=14, PICK_FOLDER_MOVE=15, ACCESS_REQUEST=20, WRITE_REQUEST=21;
     private static final Object FILE_ACTION_LOCK=DirectoryMutationGuard.FILE_ACTION_LOCK;
-    private final ThreadPoolExecutor workers = new ThreadPoolExecutor(2, 2, 0, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<Runnable>(16));
+    private final ThreadPoolExecutor workers = createLibraryWorkers();
+    private static ThreadPoolExecutor createLibraryWorkers() {
+        final AtomicInteger seq = new AtomicInteger(1);
+        ThreadPoolExecutor exec = new ThreadPoolExecutor(2, 2, 15L, TimeUnit.SECONDS,
+            new ArrayBlockingQueue<Runnable>(16), new ThreadFactory() {
+                @Override public Thread newThread(Runnable r) {
+                    Thread t = new Thread(r, "mpvtv-library-worker-" + seq.getAndIncrement());
+                    t.setDaemon(true);
+                    return t;
+                }
+            });
+        exec.allowCoreThreadTimeOut(true);
+        return exec;
+    }
     private MediaRepository repository;
     private PlaybackStateStore states;
     private SharedPreferences preferences;
@@ -82,15 +98,20 @@ public final class MainActivity extends Activity {
     private boolean destroyed, loading, directoryReady, directoryBusy, appliedDarkTheme, appliedTvMode;
     private String lastFocusedRowKey;
     private int focusGeneration;
-    private final java.util.concurrent.ExecutorService propertiesExecutor =
-        java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
-            Thread t = new Thread(r, "mpvtv-properties");
-            t.setDaemon(true);
-            return t;
-        });
+    private final java.util.concurrent.ExecutorService propertiesExecutor = createPropertiesExecutor();
+    private static java.util.concurrent.ExecutorService createPropertiesExecutor() {
+        ThreadPoolExecutor exec = new ThreadPoolExecutor(1, 1, 15L, TimeUnit.SECONDS,
+            new LinkedBlockingQueue<Runnable>(), r -> {
+                Thread t = new Thread(r, "mpvtv-properties");
+                t.setDaemon(true);
+                return t;
+            });
+        exec.allowCoreThreadTimeOut(true);
+        return exec;
+    }
     private FolderRecoveryCoordinator.Snapshot folderRecovery;
     private long navigationGeneration;
-    private boolean activityStopped = true;
+    private boolean activityStopped = true, thumbnailsDetached;
     private Cancellation fileTransfer;
     private AlertDialog fileTransferDialog;
     private String pendingFolderSource;
@@ -291,7 +312,7 @@ public final class MainActivity extends Activity {
         if(!needed.isEmpty())requestPermissions(needed.toArray(new String[0]),ACCESS_REQUEST);
     }
     @Override public void onRequestPermissionsResult(int request,String[] permissions,int[] grants) { super.onRequestPermissionsResult(request,permissions,grants); refresh(); }
-    @Override public void onResume() { super.onResume(); if (Ui.isDarkTheme(this) != appliedDarkTheme || Ui.isTelevision(this) != appliedTvMode) { recreate(); return; } activityStopped=false; if(repository!=null&&!directoryBusy){if(!directoryReady||recoveryNeeded())recoverDirectory(false);else{syncNavigation();refresh();}} }
+    @Override public void onResume() { super.onResume(); if (Ui.isDarkTheme(this) != appliedDarkTheme || Ui.isTelevision(this) != appliedTvMode) { recreate(); return; } activityStopped=false; if (thumbnailsDetached) { thumbnailsDetached = false; adapter.notifyDataSetChanged(); } if(repository!=null&&!directoryBusy){if(!directoryReady||recoveryNeeded())recoverDirectory(false);else{syncNavigation();refresh();}} }
     private boolean recoveryNeeded(){return FolderTransfer.recoveryPending(this)||folderRecovery!=null&&folderRecovery.needsAttention()||new DirectoryMutationGuard(this).pending()||preferences.contains("directory-completion-v1")||preferences.contains("folder-delete-completion-v1");}
     @Override public void onStop() {
         cancelProperties();
@@ -305,6 +326,24 @@ public final class MainActivity extends Activity {
         if(scanTask!=null)scanTask.cancel(true);
         if(!isChangingConfigurations())clearSelection();
         super.onStop();
+    }
+    @Override public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (level >= TRIM_MEMORY_RUNNING_LOW && activityStopped) {
+            rowMarkers.clear();
+            if (states != null) states.clearCache();
+            detachThumbnails(list);
+            detachThumbnails(grid);
+            thumbnailsDetached = true;
+        }
+    }
+    private static void detachThumbnails(AbsListView view) {
+        if (view == null) return;
+        for (int i = 0; i < view.getChildCount(); i++) {
+            View child = view.getChildAt(i);
+            Object tag = child == null ? null : child.getTag();
+            if (tag instanceof Holder) ((Holder) tag).image.setImageDrawable(null);
+        }
     }
     private void manualRefresh() {
         if(!destroyed&&!directoryBusy&&!directoryReady){recoverDirectory(false);return;}

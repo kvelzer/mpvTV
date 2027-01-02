@@ -173,7 +173,10 @@ public final class MetadataRepository implements ComponentCallbacks2 {
         return 0;
     }
     private static long number(String value){try{return Math.max(0,Long.parseLong(value));}catch(RuntimeException ignored){return 0;}}
-    @Override public void onTrimMemory(int level){if(level>=TRIM_MEMORY_RUNNING_LOW)cache.evictAll();}
-    @Override public void onLowMemory(){cache.evictAll();}
+    @Override public void onTrimMemory(int level){
+        if(level>=TRIM_MEMORY_RUNNING_LOW)synchronized(pending){cache.evictAll();}
+        else if(level>=TRIM_MEMORY_RUNNING_MODERATE)synchronized(pending){cache.trimToSize(cache.maxSize()/2);}
+    }
+    @Override public void onLowMemory(){synchronized(pending){cache.evictAll();}}
     @Override public void onConfigurationChanged(Configuration config){}
 }

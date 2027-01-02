@@ -24,7 +24,17 @@ import io.github.kvelzer.mpvtv.player.*;
 public final class PlayerActivity extends Activity
     implements TextureView.SurfaceTextureListener, SurfaceHolder.Callback {
   private final Handler handler = new Handler(Looper.getMainLooper());
-  private final ExecutorService workers = Executors.newSingleThreadExecutor();
+  private final ExecutorService workers = createPlayerWorker();
+  private static ExecutorService createPlayerWorker() {
+    ThreadPoolExecutor exec = new ThreadPoolExecutor(1, 1, 15L, TimeUnit.SECONDS,
+        new LinkedBlockingQueue<Runnable>(), r -> {
+          Thread t = new Thread(r, "mpvtv-player-worker");
+          t.setDaemon(true);
+          return t;
+        });
+    exec.allowCoreThreadTimeOut(true);
+    return exec;
+  }
   private PlaybackSession session;
   private MediaEngine engine;
   private PlaybackStateStore store;
@@ -79,7 +89,7 @@ public final class PlayerActivity extends Activity
   private Uri uri;
   private String mediaTitle, decoder;
   private ArrayList<String> queue;
-  private boolean loaded, applied, surfaceAttached, surfaceValid, surfacePreDetached, playbackServiceStarted, openingSettings, activityStarted, restoringSession, startPositionApplied, dragging, locked, controls = true, destroyed, reopening, backgrounding;
+  private boolean loaded, applied, surfaceAttached, surfaceValid, surfacePreDetached, playbackServiceStarted, openingSettings, activityStarted, tickRunning, tickWakeRequested, restoringSession, startPositionApplied, dragging, locked, controls = true, destroyed, reopening, backgrounding;
   private long restoreGeneration;
   private String[] lastRequestHeaders;
   private AlertDialog autoSyncProgressDialog;
@@ -248,7 +258,7 @@ public final class PlayerActivity extends Activity
       Ui.message(this, error.getMessage()); finish(); return;
     }
     reusedSession = previousSession != null && session == previousSession;
-    session.activityAttached = true;
+    session.setActivityAttached(true);
     if (!queue.isEmpty() && getIntent().getStringArrayListExtra("queue") == null)
       session.playbackContext.setQueue(queue);
     if (notificationReturn && reusedSession)
@@ -607,6 +617,7 @@ public final class PlayerActivity extends Activity
         state.panX = Math.round(panX);
         state.panY = Math.round(panY);
         state.zoomWidth = Math.round(zoom * 1000);
+        if (session != null) session.notifySettingsChanged();
       }
     });
     gestures = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
@@ -803,13 +814,18 @@ public final class PlayerActivity extends Activity
     applySubtitlePlacement();
     applySubtitleSelection();
   }
+  private boolean allowsBackgroundPlayback() {
+    return backgrounding || enteringPip
+        || (store != null && store.preferences().getBoolean("background_play", false))
+        || (Build.VERSION.SDK_INT >= 26 && Api26.isInPip(this));
+  }
   @Override
   public boolean onSurfaceTextureDestroyed(SurfaceTexture texture) {
     surfaceAttached = false;
     resetDisplayFrameRate(surface);
     if (engine != null) {
       try {
-        if (engine.isPlaying()) engine.pause();
+        if (!allowsBackgroundPlayback() && engine.isPlaying()) engine.pause();
       } catch (Exception ignored) {
       }
       try {
@@ -857,7 +873,7 @@ public final class PlayerActivity extends Activity
     }
     if (engine != null) {
       try {
-        if (engine.isPlaying()) engine.pause();
+        if (!allowsBackgroundPlayback() && engine.isPlaying()) engine.pause();
       } catch (Exception ignored) {}
       if (engine instanceof MpvEngine) {
         try { ((MpvEngine) engine).setSubtitleOverlaySurface(null); } catch (Exception ignored) {}
@@ -875,9 +891,7 @@ public final class PlayerActivity extends Activity
     if (destroyed || isFinishing() || reopening) return;
     final Intent intent = new Intent(this, SettingsActivity.class);
     if (section != null && !section.isEmpty()) intent.putExtra("section", section);
-    boolean allowBg = backgrounding || enteringPip
-        || store.preferences().getBoolean("background_play", false)
-        || (Build.VERSION.SDK_INT >= 26 && Api26.isInPip(this));
+    boolean allowBg = allowsBackgroundPlayback();
     if (!Ui.isTelevision(this) || allowBg || !ownsSession()
         || !(engine instanceof MpvEngine) || !((MpvEngine) engine).usesNativeHardwareSurface()
         || surfacePreDetached) {
@@ -939,113 +953,147 @@ public final class PlayerActivity extends Activity
       stopService(new Intent(this, PlaybackService.class));
     } catch (Exception ignored) { }
   }
+  private void wakeTickSoon() {
+    if (!activityStarted || destroyed || reopening || networkStopped || localOpenFailed || engine == null)
+      return;
+    if (tickRunning) {
+      tickWakeRequested = true;
+      return;
+    }
+    handler.removeCallbacks(tick);
+    handler.post(tick);
+  }
+  private void clearKeepScreenOn() {
+    lastKeepScreenOn = false;
+    getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+  }
   private final Runnable tick = new Runnable() {
     public void run() {
-      if (destroyed || reopening || networkStopped || localOpenFailed || engine == null)
+      if (!activityStarted || destroyed || reopening || networkStopped || localOpenFailed || engine == null)
         return;
+      tickRunning = true;
+      tickWakeRequested = false;
+      boolean playing = false, buffering = false;
+      boolean inPip = Build.VERSION.SDK_INT >= 26 && Api26.isInPip(PlayerActivity.this);
       try {
-        if (session != null && session.checkSleepTimer())
-          showHud("Sleep timer");
-        for (int i = 0; i < 8; i++) {
-          String event = session.pollEvent();
-          if (event == null)
-            break;
-          if ("end-file".equals(event)) {
-            completePlaybackEnd();
-            if (destroyed || reopening || networkStopped || localOpenFailed || engine == null) return;
-          }
-          if (event.startsWith("error:")) {
-            status.setText(event.substring(6));
-            status.setVisibility(View.VISIBLE);
-          }
-        }
-        if (destroyed || reopening || networkStopped || localOpenFailed || engine == null) return;
-        if (engine.isReady() && !applied) {
-          applied = true;
-          applyState();
-          if (destroyed || reopening || networkStopped || localOpenFailed || engine == null) return;
-          applyHdrDisplayMode();
-          if (destroyed || reopening || networkStopped || localOpenFailed || engine == null) return;
-          applyDisplayFrameRate();
-          transform();
-          autoSubtitles();
-          if (destroyed || reopening || networkStopped || localOpenFailed || engine == null) return;
-        }
-        if (applied && engine.isReady()) applyPickedTracks();
-        if (applied) {
-          int videoWidth = engine.width(), videoHeight = engine.height();
-          boolean dimsChanged = videoWidth > 0 && videoHeight > 0
-              && (videoWidth != knownVideoWidth || videoHeight != knownVideoHeight);
-          if (videoWidth > 0 && videoHeight > 0
-              && (dimsChanged || video.getWidth() != knownViewWidth || video.getHeight() != knownViewHeight)) {
-            knownVideoWidth = videoWidth;
-            knownVideoHeight = videoHeight;
-            knownViewWidth = video.getWidth();
-            knownViewHeight = video.getHeight();
-            transform();
-            if (dimsChanged) {
-              if ("HW (GPU)".equals(decoder) && isUnsupportedUhdHwPlus(videoWidth, videoHeight)) {
-                DiagnosticLog.event(PlayerActivity.this, "Player", "hwplus_uhd_tv_auto_fallback "
-                    + videoWidth + "x" + videoHeight);
-                Ui.message(PlayerActivity.this, "HW (GPU) is not supported for 4K video on this TV; switched to HW");
-                reopenWithDecoder("HW");
-                return;
-              }
-              applyHdrDisplayMode();
-              if (destroyed || reopening || networkStopped || localOpenFailed || engine == null) return;
-              applyDisplayFrameRate();
-              applySubtitleSelection();
-              updateDecoderButton();
-              if (destroyed || reopening || networkStopped || localOpenFailed || engine == null) return;
+        try {
+          if (session != null && session.checkSleepTimer())
+            showHud("Sleep timer");
+          for (int i = 0; i < 8; i++) {
+            String event = session.pollEvent();
+            if (event == null)
+              break;
+            if ("end-file".equals(event)) {
+              completePlaybackEnd();
+              if (!activityStarted || destroyed || reopening || networkStopped || localOpenFailed || engine == null) return;
+            }
+            if (event.startsWith("error:")) {
+              status.setText(event.substring(6));
+              status.setVisibility(View.VISIBLE);
             }
           }
-          long pos = session.position(), duration = engine.duration();
-          if (engine.isReady()) {
-            lastPlaybackPosition = pos;
-            if (duration > 0) lastPlaybackDuration = duration;
+          if (!activityStarted || destroyed || reopening || networkStopped || localOpenFailed || engine == null) return;
+          if (engine.isReady() && !applied) {
+            applied = true;
+            applyState();
+            if (!activityStarted || destroyed || reopening || networkStopped || localOpenFailed || engine == null) return;
+            applyHdrDisplayMode();
+            if (!activityStarted || destroyed || reopening || networkStopped || localOpenFailed || engine == null) return;
+            applyDisplayFrameRate();
+            transform();
+            autoSubtitles();
+            if (!activityStarted || destroyed || reopening || networkStopped || localOpenFailed || engine == null) return;
           }
-          if (controls) refreshControlsState(pos, duration);
-          updatePipActions();
-          updateSubtitles(engine.position());
-          updateChapterSelection(pos);
-          if (state.repeatA >= 0 && state.repeatB > state.repeatA && pos >= state.repeatB)
-            session.seekExact(state.repeatA);
-          if (status.getVisibility() == View.VISIBLE && engine.status().isEmpty())
-            status.setVisibility(View.GONE);
+          if (applied && engine.isReady()) applyPickedTracks();
+          if (applied) {
+            int videoWidth = engine.width(), videoHeight = engine.height();
+            boolean dimsChanged = videoWidth > 0 && videoHeight > 0
+                && (videoWidth != knownVideoWidth || videoHeight != knownVideoHeight);
+            if (videoWidth > 0 && videoHeight > 0
+                && (dimsChanged || video.getWidth() != knownViewWidth || video.getHeight() != knownViewHeight)) {
+              knownVideoWidth = videoWidth;
+              knownVideoHeight = videoHeight;
+              knownViewWidth = video.getWidth();
+              knownViewHeight = video.getHeight();
+              transform();
+              if (dimsChanged) {
+                if ("HW (GPU)".equals(decoder) && isUnsupportedUhdHwPlus(videoWidth, videoHeight)) {
+                  DiagnosticLog.event(PlayerActivity.this, "Player", "hwplus_uhd_tv_auto_fallback "
+                      + videoWidth + "x" + videoHeight);
+                  Ui.message(PlayerActivity.this, "HW (GPU) is not supported for 4K video on this TV; switched to HW");
+                  reopenWithDecoder("HW");
+                  return;
+                }
+                applyHdrDisplayMode();
+                if (!activityStarted || destroyed || reopening || networkStopped || localOpenFailed || engine == null) return;
+                applyDisplayFrameRate();
+                applySubtitleSelection();
+                updateDecoderButton();
+                if (!activityStarted || destroyed || reopening || networkStopped || localOpenFailed || engine == null) return;
+              }
+            }
+            long pos = session.position(), duration = engine.duration();
+            if (engine.isReady()) {
+              lastPlaybackPosition = pos;
+              if (duration > 0) lastPlaybackDuration = duration;
+            }
+            if (controls && !inPip) refreshControlsState(pos, duration);
+            updatePipActions();
+            updateSubtitles(engine.position());
+            updateChapterSelection(pos);
+            if (state.repeatA >= 0 && state.repeatB > state.repeatA && pos >= state.repeatB)
+              session.seekExact(state.repeatA);
+            if (status.getVisibility() == View.VISIBLE && engine.status().isEmpty())
+              status.setVisibility(View.GONE);
+          }
+          updateNetworkPlayback(inPip);
+        } catch (Exception ex) {
+          status.setText(ex.getMessage());
+          status.setVisibility(View.VISIBLE);
         }
-        updateNetworkPlayback();
-      } catch (Exception ex) {
-        status.setText(ex.getMessage());
-        status.setVisibility(View.VISIBLE);
+        boolean keepOn = store.preferences().getBoolean("keep_screen_on", true)
+            && engine != null && !destroyed && !networkStopped && !localOpenFailed;
+        if (lastKeepScreenOn == null || lastKeepScreenOn.booleanValue() != keepOn) {
+          lastKeepScreenOn = keepOn;
+          if (keepOn) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+          else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        }
+        if (temporarySpeed && engine != null && !engine.isPlaying()) endTemporarySpeed();
+        long nowMs = android.os.SystemClock.uptimeMillis();
+        playing = engine != null && engine.isPlaying();
+        buffering = engine != null && engine.isBuffering();
+        boolean dimEligible = engine != null && applied && engine.isReady() && !buffering
+            && hasWindowFocus() && !inPip && !dragging && !popupOpen
+            && (recoveryPanel == null || recoveryPanel.getVisibility() != View.VISIBLE);
+        boolean shouldDim = idleDimmer.update(nowMs, idleDimTimeoutMs(),
+            engine != null && !playing, dimEligible);
+        setIdleDimmed(shouldDim);
+        if (controls && !inPip && engine != null
+            && controlAutoHide.due(nowMs, controlHideDelay(), systemVolumeUntil,
+                store.preferences().getBoolean("interface_auto_hide", true), playing && !buffering,
+                engine.width() > 0 && engine.height() > 0, controls,
+                locked || dragging || temporarySpeed || popupOpen || !hasWindowFocus() || inPip)
+            && !shouldSuppressControlAutoHide())
+          setControlsVisible(false);
+      } finally {
+        tickRunning = false;
       }
-      boolean keepOn = store.preferences().getBoolean("keep_screen_on", true)
-          && engine != null && !destroyed && !networkStopped && !localOpenFailed;
-      if (lastKeepScreenOn == null || lastKeepScreenOn.booleanValue() != keepOn) {
-        lastKeepScreenOn = keepOn;
-        if (keepOn) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+      if (activityStarted && !destroyed && !reopening && !networkStopped && !localOpenFailed && engine != null) {
+        handler.removeCallbacks(this);
+        if (tickWakeRequested) {
+          tickWakeRequested = false;
+          handler.post(this);
+        } else {
+          long nextDelay = PlaybackServicePolicy.nextPlayerTickDelayMs(
+              applied, playing, buffering, controls, inPip,
+              session != null && session.hasPendingSeek(), dragging,
+              session != null && session.hasEnded());
+          handler.postDelayed(this, nextDelay);
+        }
       }
-      if (temporarySpeed && engine != null && !engine.isPlaying()) endTemporarySpeed();
-      long nowMs = android.os.SystemClock.uptimeMillis();
-      boolean inPip = Build.VERSION.SDK_INT >= 26 && Api26.isInPip(PlayerActivity.this);
-      boolean dimEligible = engine != null && applied && engine.isReady() && !engine.isBuffering()
-          && hasWindowFocus() && !inPip && !dragging && !popupOpen
-          && (recoveryPanel == null || recoveryPanel.getVisibility() != View.VISIBLE);
-      boolean shouldDim = idleDimmer.update(nowMs, idleDimTimeoutMs(),
-          engine != null && !engine.isPlaying(), dimEligible);
-      setIdleDimmed(shouldDim);
-      if (controls && engine != null
-          && controlAutoHide.due(nowMs, controlHideDelay(), systemVolumeUntil,
-              store.preferences().getBoolean("interface_auto_hide", true), engine.isPlaying() && !engine.isBuffering(),
-              engine.width() > 0 && engine.height() > 0, controls,
-              locked || dragging || temporarySpeed || popupOpen || !hasWindowFocus() || inPip)
-          && !shouldSuppressControlAutoHide())
-        setControlsVisible(false);
-      if (!destroyed && !reopening && !networkStopped && !localOpenFailed)
-        handler.postDelayed(this, applied ? 200 : 30);
     }
   };
-  private void updateNetworkPlayback() {
+  private void updateNetworkPlayback(boolean inPip) {
     if (localOpenFailed) return;
     if (!networkSource) {
       boolean visible = !engine.status().isEmpty();
@@ -1061,9 +1109,13 @@ public final class PlayerActivity extends Activity
     boolean visible = phase != NetworkPlayback.Phase.PLAYABLE;
     if (engine instanceof MpvEngine && engine.isReady()) {
       MpvEngine mpv = (MpvEngine) engine;
-      mpv.requestCacheStateRefreshAsync((controls || visible) ? 1000L : 2000L);
-      lastCacheBufferedBytes = mpv.cacheSnapshot().displayBytes();
       lastCacheSpeedBps = mpv.cacheSpeedBytesPerSec();
+      long sampleInterval = PlaybackServicePolicy.networkCacheSampleIntervalMs(
+          controls, inPip, visible, engine.isPlaying(), lastCacheSpeedBps, mpv.isDiskCacheActive());
+      if (sampleInterval > 0L) {
+        mpv.requestCacheStateRefreshAsync(sampleInterval);
+      }
+      lastCacheBufferedBytes = mpv.cacheSnapshot().displayBytes();
     }
     recoveryPanel.setVisibility(visible ? View.VISIBLE : View.GONE);
     if (visible) {
@@ -1192,12 +1244,14 @@ public final class PlayerActivity extends Activity
     state.panX = state.panY = 0;
     state.zoomWidth = 1000;
     transform();
+    if (session != null) session.notifySettingsChanged();
     showHud(labels[nextIdx]);
   }
   private void failNetworkPlayback(String reason) {
     if (networkStopped) return;
     DiagnosticLog.event(this, "Player", "failNetworkPlayback decoder=" + decoder + " reason=" + reason);
     networkStopped = true;
+    clearKeepScreenOn();
     String message = reason == null || reason.isEmpty() ? "Unable to play the network stream." : reason;
     networkPlayback.fail(message);
     if (applied) state.positionMs = lastPlaybackPosition;
@@ -1246,6 +1300,7 @@ public final class PlayerActivity extends Activity
     DiagnosticLog.event(this, "Player", "failLocalPlayback decoder=" + decoder
         + " status=" + (engine == null ? "null" : engine.status()));
     localOpenFailed = true;
+    clearKeepScreenOn();
     handler.removeCallbacks(tick);
     if (session != null) session.requestPause();
     else if (engine != null) engine.pause();
@@ -1815,6 +1870,7 @@ public final class PlayerActivity extends Activity
           + ", before=" + wasPlaying + ", after=" + engine.isPlaying());
     updatePlayButton(engine.isReady() ? engine.isPlaying() : session.playWhenReady());
     updatePipActions();
+    wakeTickSoon();
   }
   private void toggleControls() {
     if (locked) {
@@ -1847,6 +1903,7 @@ public final class PlayerActivity extends Activity
       updateVolumeButton(true);
       refreshVisibleControls();
       if ("Auto".equals(decoder) && engine != null && engine.isReady()) updateDecoderButton();
+      wakeTickSoon();
     }
     applySubtitleGeometry();
     getWindow().getDecorView().setSystemUiVisibility(controls ? View.SYSTEM_UI_FLAG_LAYOUT_STABLE
@@ -1868,6 +1925,7 @@ public final class PlayerActivity extends Activity
       holdConsumed = true;
       session.temporaryPlaybackSpeed = value;
       engine.setSpeed(value);
+      session.notifyPlaybackTransition();
       showHud("Hold: " + Math.round(value * 100) + "%");
       handler.removeCallbacks(PlayerActivity.this.hideHud);
     }
@@ -1879,6 +1937,7 @@ public final class PlayerActivity extends Activity
     if (session == null || engine == null) return;
     session.temporaryPlaybackSpeed = 0;
     engine.setSpeed(speedBeforeHold);
+    session.notifyPlaybackTransition();
     hud.setVisibility(View.GONE);
   }
   @Override public boolean dispatchTouchEvent(MotionEvent event) {
@@ -2700,6 +2759,7 @@ public final class PlayerActivity extends Activity
                   state.panX = state.panY = 0;
                   state.zoomWidth = 1000;
                   transform();
+                  if (session != null) session.notifySettingsChanged();
                 })
             .show();
         break;
@@ -2714,6 +2774,7 @@ public final class PlayerActivity extends Activity
                   panX = panY = 0;
                   state.panX = state.panY = 0;
                   transform();
+                  if (session != null) session.notifySettingsChanged();
                 })
             .show();
         break;
@@ -2724,17 +2785,20 @@ public final class PlayerActivity extends Activity
         new AlertDialog.Builder(this)
             .setTitle("Repeat")
             .setItems(new String[] {"Off", "One", "All", "Shuffle"},
-                (d, w)
-                    -> store.preferences()
-                        .edit()
-                        .putString("repeat", new String[] {"none", "one", "all", "shuffle"}[w])
-                        .apply())
+                (d, w) -> {
+                  store.preferences()
+                      .edit()
+                      .putString("repeat", new String[] {"none", "one", "all", "shuffle"}[w])
+                      .apply();
+                  if (session != null) session.notifyPlaybackTransition();
+                })
             .show();
         break;
       case "A–B repeat":
         if (state.repeatA < 0) {
           state.repeatA = engine.position();
           showHud("A: " + Ui.time(state.repeatA));
+          if (session != null) session.notifySettingsChanged();
         } else if (state.repeatB < 0) {
           long candidateB = engine.position();
           if (candidateB <= state.repeatA) {
@@ -2742,11 +2806,13 @@ public final class PlayerActivity extends Activity
           } else {
             state.repeatB = candidateB;
             showHud("B: " + Ui.time(state.repeatB));
+            if (session != null) session.notifySettingsChanged();
           }
         } else {
           state.repeatA = -1;
           state.repeatB = -1;
           showHud("A–B repeat off");
+          if (session != null) session.notifySettingsChanged();
         }
         break;
       case "Sleep timer":
@@ -2829,7 +2895,7 @@ public final class PlayerActivity extends Activity
         if (engine instanceof MpvEngine) {
       try { ((MpvEngine) engine).setSubtitleOverlaySurface(null); } catch (Exception ignored) {}
     }
-    if (session != null) session.activityAttached = false;
+    if (session != null) session.setActivityAttached(false);
         engine.setSurface(null);
         finish();
         break;
@@ -3077,10 +3143,13 @@ public final class PlayerActivity extends Activity
           updateSpeedSeekBar(s);
           if (Math.abs(state.playbackSpeed - 1.0) > 0.01) resetDisplayFrameRate(activeSurface());
           else applyDisplayFrameRate();
+          if (session != null) session.notifySettingsChanged();
         }
       }
       public void onStartTrackingTouch(SeekBar s) {}
-      public void onStopTrackingTouch(SeekBar s) {}
+      public void onStopTrackingTouch(SeekBar s) {
+        if (session != null) session.notifySettingsChanged();
+      }
     });
     new AlertDialog.Builder(this)
         .setTitle("Playback speed")
@@ -3095,6 +3164,7 @@ public final class PlayerActivity extends Activity
               updateSpeedButton();
               updateSpeedSeekBar(bar);
               applyDisplayFrameRate();
+              if (session != null) session.notifySettingsChanged();
             })
         .show();
   }
@@ -3222,6 +3292,7 @@ public final class PlayerActivity extends Activity
     engine.setAudioDelay(state.audioOffsetMs / 1000.0);
     engine.setSubtitleDelay(state.subtitleSyncMs / 1000.0);
     if (composingSubtitles) updateSubtitles(engine.position());
+    if (session != null) session.notifySettingsChanged();
   }
   private void subtitleSpeedDialog() {
     double pct = state.subtitleSpeed * 100.0;
@@ -3517,6 +3588,7 @@ public final class PlayerActivity extends Activity
     engine.setSubtitleSpeed(state.subtitleSpeed);
     if (composingSubtitles)
       updateSubtitles(engine.position());
+    if (session != null) session.notifySettingsChanged();
   }
   private void selectDeinterlacer(int choice) {
     if (!(engine instanceof MpvEngine) || !((MpvEngine) engine).canDeinterlace()) return;
@@ -3607,6 +3679,7 @@ public final class PlayerActivity extends Activity
                 state.videoTrack = id;
                 updateDecoderButton();
               }
+              if (session != null) session.notifySettingsChanged();
               d.dismiss();
             })
         .show();
@@ -3740,6 +3813,8 @@ public final class PlayerActivity extends Activity
     session.cancelSeek();
     long duration=engine.duration();boolean paused=!engine.isPlaying();
     engine.seek(position);
+    session.notifyPlaybackTransition();
+    wakeTickSoon();
     // A paused terminal seek need not produce a native end-file event.
     if(paused && duration>0 && position>=duration-1)completePlaybackEnd();
   }
@@ -3754,7 +3829,9 @@ public final class PlayerActivity extends Activity
       lastPlaybackPosition = lastPlaybackDuration;
     networkEnded=true;long loopA=state.repeatA,loopB=state.repeatB;
     boolean repeatOne="one".equals(store.preferences().getString("repeat","none"));
-    session.completed(loopA>=0 && loopB>loopA || repeatOne);
+    boolean continuing = (loopA >= 0 && loopB > loopA) || repeatOne;
+    session.completed(continuing);
+    if (!continuing && engine instanceof MpvEngine) ((MpvEngine) engine).onPlaybackEnded();
     if(loopA>=0 && loopB>loopA)restart(loopA);
     else if(repeatOne)restart(0);
     else if(!next(1) && !stickyPlayback
@@ -4501,6 +4578,7 @@ public final class PlayerActivity extends Activity
       applySubtitlePlacement();
     });
     if (inPip) updatePipActions();
+    else wakeTickSoon();
   }
   @Override
   public void onUserLeaveHint() {
@@ -5031,6 +5109,7 @@ public final class PlayerActivity extends Activity
     // held keys coalesce past the 125 ms repeat interval and commit 30 ms after release.
     long delayMs = repeating ? 200 : isTargetBuffered(target) ? 60 : 200;
     handler.postDelayed(commitPendingSeek, delayMs);
+    wakeTickSoon();
   }
   private void revealControlsForRemote() {
     setControlsVisible(true);
@@ -5517,6 +5596,7 @@ public final class PlayerActivity extends Activity
               else if (act == 1) session.playbackContext.moveItem(idx, idx + 1);
               else if (act == 2) session.playbackContext.removeItem(idx);
               queue = new ArrayList<>(session.playbackContext.items());
+              session.notifyPlaybackTransition();
               queueDialog();
             })
             .show())
@@ -5567,6 +5647,7 @@ public final class PlayerActivity extends Activity
   protected void onStart() {
     super.onStart();
     activityStarted = true;
+    wakeTickSoon();
   }
   private void restoreSessionInPlace() {
     if (restoringSession || destroyed || isFinishing() || reopening || uri == null) return;
@@ -5670,7 +5751,7 @@ public final class PlayerActivity extends Activity
           return;
         }
         session = fresh;
-        session.activityAttached = true;
+        session.setActivityAttached(true);
         if (queue != null && !queue.isEmpty()) session.playbackContext.setQueue(queue);
         engine = session.engine;
         state = session.state;
@@ -5727,7 +5808,8 @@ public final class PlayerActivity extends Activity
         attachSurface(live, bounds.width(), bounds.height());
       }
     }
-    if (session != null) session.activityAttached = true;
+    activityStarted = true;
+    if (session != null) session.setActivityAttached(true);
     controlAutoHide.reset();
     handler.removeCallbacks(tick);
     idleDimmer.activity(android.os.SystemClock.uptimeMillis());
@@ -5754,9 +5836,7 @@ public final class PlayerActivity extends Activity
     flushPendingSeek();
     controlAutoHide.reset();
     if (!reopening && ownsSession()) session.save();
-    boolean allowBg = backgrounding || enteringPip
-        || store.preferences().getBoolean("background_play", false)
-        || (Build.VERSION.SDK_INT >= 26 && Api26.isInPip(this));
+    boolean allowBg = allowsBackgroundPlayback();
     if (!reopening && ownsSession() && engine != null && !isChangingConfigurations() && !allowBg) {
       resetDisplayFrameRate(activeSurface());
       session.requestPause();
@@ -5766,6 +5846,7 @@ public final class PlayerActivity extends Activity
   @Override
   public void onStop() {
     activityStarted = false;
+    tickWakeRequested = false;
     restoreGeneration++;
     restoringSession = false;
     handler.removeCallbacks(tick);
@@ -5775,10 +5856,8 @@ public final class PlayerActivity extends Activity
       super.onStop();
       return;
     }
-    session.activityAttached = false;
-    boolean allowBg = backgrounding || enteringPip
-        || store.preferences().getBoolean("background_play", false)
-        || (Build.VERSION.SDK_INT >= 26 && Api26.isInPip(this));
+    session.setActivityAttached(false);
+    boolean allowBg = allowsBackgroundPlayback();
     if (!reopening && !isChangingConfigurations() && !allowBg) {
       session.save();
       if (state != null && state.positionMs > 0L) lastPlaybackPosition = state.positionMs;
@@ -5807,6 +5886,8 @@ public final class PlayerActivity extends Activity
   }
   @Override
   public void onDestroy() {
+    activityStarted = false;
+    tickWakeRequested = false;
     destroyed = true;
     restoreGeneration++;
     restoringSession = false;
@@ -5814,7 +5895,7 @@ public final class PlayerActivity extends Activity
     if (ownsSession() && engine instanceof MpvEngine) {
       try { ((MpvEngine) engine).setSubtitleOverlaySurface(null); } catch (Exception ignored) {}
     }
-    if (ownsSession()) session.activityAttached = false;
+    if (ownsSession()) session.setActivityAttached(false);
     if (chapterDialog != null) chapterDialog.dismiss();
     if (playerPopup != null) playerPopup.dismiss();
     cancelAutoSync();

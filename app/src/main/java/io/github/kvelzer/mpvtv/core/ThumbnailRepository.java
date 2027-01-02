@@ -53,8 +53,10 @@ public final class ThumbnailRepository implements ComponentCallbacks2 {
     private final Map<String, Batch> pending = new HashMap<>();
     private final List<Listener> deliveries = new ArrayList<>();
     private final ThreadPoolExecutor executor;
+    private volatile ThreadPoolExecutor cancelExecutor;
     private final FrameDecoder decoder;
     private volatile FallbackDecoder fallback;
+    private final long cancelIdleKeepAliveMs;
     private static final class Batch {
         final List<Listener> listeners=new ArrayList<>();
         Runnable task;
@@ -82,14 +84,53 @@ public final class ThumbnailRepository implements ComponentCallbacks2 {
     }
     ThumbnailRepository(Context context,FrameDecoder decoder) { this(context,decoder,null); }
     ThumbnailRepository(Context context,FrameDecoder decoder,FallbackDecoder fallback) {
+        this(context, decoder, fallback, 15_000L);
+    }
+    ThumbnailRepository(Context context,FrameDecoder decoder,FallbackDecoder fallback,long cancelIdleKeepAliveMs) {
         this.fallback=fallback;
         this.context = context;this.decoder=decoder;
-        int max = (int) Math.min(24 * 1024 * 1024, Math.max(2 * 1024 * 1024, Runtime.getRuntime().maxMemory() / 16));
+        this.cancelIdleKeepAliveMs = Math.max(1L, cancelIdleKeepAliveMs);
+        boolean lowRam = false;
+        try {
+            android.app.ActivityManager am = (android.app.ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE);
+            lowRam = am != null && am.isLowRamDevice();
+        } catch (RuntimeException ignored) { }
+        int ceiling = lowRam ? (8 * 1024 * 1024) : (24 * 1024 * 1024);
+        int max = (int) Math.min(ceiling, Math.max(2 * 1024 * 1024, Runtime.getRuntime().maxMemory() / 16));
         cache = new LruCache<String, Bitmap>(max) { @Override protected int sizeOf(String key, Bitmap bitmap) { return bitmap.getByteCount(); } };
         executor = new ThreadPoolExecutor(1, 1, 15L, TimeUnit.SECONDS, new ArrayBlockingQueue<Runnable>(32),
                 new ThreadFactory() { @Override public Thread newThread(Runnable task) { Thread t = new Thread(task, "media-thumbnails"); t.setDaemon(true); return t; } });
         executor.allowCoreThreadTimeOut(true);
         context.registerComponentCallbacks(this);
+    }
+    private ThreadPoolExecutor ensureCancelExecutor() {
+        ThreadPoolExecutor exec = cancelExecutor;
+        if (exec != null) return exec;
+        synchronized (this) {
+            if (cancelExecutor == null) {
+                ThreadPoolExecutor created = new ThreadPoolExecutor(1, 1, cancelIdleKeepAliveMs, TimeUnit.MILLISECONDS,
+                        new ArrayBlockingQueue<Runnable>(32),
+                        new ThreadFactory() { @Override public Thread newThread(Runnable task) { Thread t = new Thread(task, "media-thumb-cancel"); t.setDaemon(true); return t; } });
+                created.allowCoreThreadTimeOut(true);
+                cancelExecutor = created;
+            }
+            return cancelExecutor;
+        }
+    }
+    private void cancelSignalAsync(final CancellationSignal signal) {
+        if (signal == null) return;
+        try {
+            ensureCancelExecutor().execute(new Runnable() {
+                @Override public void run() { cancelSignalQuietly(signal); }
+            });
+        } catch (java.util.concurrent.RejectedExecutionException ignored) {
+            // Queue saturated with stalled provider cancels; never block caller/UI thread.
+        }
+    }
+    /** Package-private diagnostic for host tests verifying lazy creation and idle expiry. */
+    int cancelWorkerPoolSize() {
+        ThreadPoolExecutor exec = cancelExecutor;
+        return exec == null ? 0 : exec.getPoolSize();
     }
     private static String cacheKey(MediaItem item, int requestedWidth, int requestedHeight) {
         int width = Math.max(1, Math.min(384, requestedWidth)), height = Math.max(1, Math.min(216, requestedHeight));
@@ -140,7 +181,7 @@ public final class ThumbnailRepository implements ComponentCallbacks2 {
                     }
                 }
             }
-            cancelSignalQuietly(signalToCancel);
+            cancelSignalAsync(signalToCancel);
             if (toRemove != null) executor.remove(toRemove);
         }});
     }
@@ -225,7 +266,7 @@ public final class ThumbnailRepository implements ComponentCallbacks2 {
             }
             for(Listener listener:deliveries)if(uri.equals(listener.uri))listener.invalidated=true;
         }
-        for (CancellationSignal s : signals) cancelSignalQuietly(s);
+        for (CancellationSignal s : signals) cancelSignalAsync(s);
         for (Runnable task : queued) executor.remove(task);
     }
     public void clear() {
@@ -234,7 +275,15 @@ public final class ThumbnailRepository implements ComponentCallbacks2 {
             failures.evictAll();
         }
     }
-    @Override public void onTrimMemory(int level) { if (level >= TRIM_MEMORY_RUNNING_LOW) cache.evictAll(); }
-    @Override public void onLowMemory() { cache.evictAll(); }
+    @Override public void onTrimMemory(int level) {
+        if (level >= TRIM_MEMORY_RUNNING_LOW) {
+            clear();
+        } else if (level >= TRIM_MEMORY_RUNNING_MODERATE) {
+            synchronized (pending) {
+                cache.trimToSize(cache.maxSize() / 2);
+            }
+        }
+    }
+    @Override public void onLowMemory() { clear(); }
     @Override public void onConfigurationChanged(Configuration configuration) { }
 }

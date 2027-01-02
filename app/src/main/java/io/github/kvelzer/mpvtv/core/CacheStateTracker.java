@@ -4,9 +4,9 @@
 package io.github.kvelzer.mpvtv.core;
 
 import java.util.Arrays;
-import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -176,11 +176,21 @@ public final class CacheStateTracker {
 
   /** Leaf lock for executor and periodic monitor registration. Never nests stateLock. */
   private final Object execLock = new Object();
-  private ScheduledExecutorService executor;
+  private final long idleKeepAliveMs;
+  private ScheduledThreadPoolExecutor executor;
   private ScheduledFuture<?> periodicTask;
   private long periodicToken;
   private final AtomicBoolean inFlight = new AtomicBoolean(false);
   private volatile long lastRequestUptimeMs;
+
+  public CacheStateTracker() {
+    this(15_000L);
+  }
+
+  /** Construct a tracker with an explicit idle keep-alive timeout for the lazy sampler thread. */
+  public CacheStateTracker(long idleKeepAliveMs) {
+    this.idleKeepAliveMs = Math.max(1L, idleKeepAliveMs);
+  }
 
   public Snapshot snapshot() {
     return snapshot;
@@ -414,13 +424,20 @@ public final class CacheStateTracker {
     }
   }
 
+  /** Current live worker count for diagnostics and host tests (0 when unused or idle-expired). */
+  public int activeWorkerPoolSize() {
+    synchronized (execLock) {
+      return executor == null ? 0 : executor.getPoolSize();
+    }
+  }
+
   public void close() {
     synchronized (stateLock) {
       closed = true;
       publishedSampleSeq = ++nextSampleSeq;
       snapshot = Snapshot.EMPTY;
     }
-    ScheduledExecutorService exec;
+    ScheduledThreadPoolExecutor exec;
     ScheduledFuture<?> task;
     synchronized (execLock) {
       task = periodicTask;
@@ -442,13 +459,17 @@ public final class CacheStateTracker {
   private ScheduledExecutorService ensureExecutorLocked() {
     if (closed) return null;
     if (executor == null) {
-      executor = Executors.newSingleThreadScheduledExecutor(new ThreadFactory() {
+      ScheduledThreadPoolExecutor created = new ScheduledThreadPoolExecutor(1, new ThreadFactory() {
         @Override public Thread newThread(Runnable r) {
           Thread t = new Thread(r, "mpvtv-cache-sampler");
           t.setDaemon(true);
           return t;
         }
       });
+      created.setKeepAliveTime(idleKeepAliveMs, TimeUnit.MILLISECONDS);
+      created.allowCoreThreadTimeOut(true);
+      created.setRemoveOnCancelPolicy(true);
+      executor = created;
     }
     return executor;
   }

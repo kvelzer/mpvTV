@@ -10,14 +10,33 @@ import android.media.session.PlaybackState;
 import android.net.Uri;
 import android.os.*;
 import io.github.kvelzer.mpvtv.core.NetworkRequest;
+import io.github.kvelzer.mpvtv.core.PlaybackServicePolicy;
 import io.github.kvelzer.mpvtv.core.PlaybackStateStore;
 import io.github.kvelzer.mpvtv.core.SubtitleRepository;
 import io.github.kvelzer.mpvtv.player.PlaybackSession;
 import io.github.kvelzer.mpvtv.player.SmbStreamProxy;
+import java.util.concurrent.atomic.AtomicBoolean;
 public final class PlaybackService extends Service {
+  private static volatile Boolean cachedHardwareTv;
   private final Handler handler = new Handler(Looper.getMainLooper());
+  private final AtomicBoolean wakePending = new AtomicBoolean(false);
+  private volatile boolean serviceDestroyed;
   private MediaSession mediaSession;
   private SharedPreferences preferences;
+  private PlaybackServicePolicy.NotificationKey lastNotificationKey;
+  private PlaybackServicePolicy.MetadataKey lastMetadataKey;
+  private boolean hasPlaybackState;
+  private int lastPlaybackStateCode;
+  private long lastPlaybackActions;
+  private long lastPlaybackPositionMs;
+  private float lastPlaybackSpeed;
+  private long lastPlaybackStateElapsedMs;
+  private final PlaybackSession.StateListener sessionStateListener =
+      new PlaybackSession.StateListener() {
+        @Override public void onPlaybackStateChanged(PlaybackSession session) {
+          requestImmediateUpdate();
+        }
+      };
   private final SharedPreferences.OnSharedPreferenceChangeListener preferenceListener =
       new SharedPreferences.OnSharedPreferenceChangeListener() {
         public void onSharedPreferenceChanged(SharedPreferences shared, String key) {
@@ -30,10 +49,14 @@ public final class PlaybackService extends Service {
     android.app.UiModeManager um = (android.app.UiModeManager) c.getSystemService(Context.UI_MODE_SERVICE);
     if (um != null && um.getCurrentModeType() == android.content.res.Configuration.UI_MODE_TYPE_TELEVISION)
       return true;
+    Boolean hw = cachedHardwareTv;
+    if (hw != null) return hw;
     android.content.pm.PackageManager pm = c.getPackageManager();
-    return pm != null && (pm.hasSystemFeature(android.content.pm.PackageManager.FEATURE_LEANBACK)
+    boolean detected = pm != null && (pm.hasSystemFeature(android.content.pm.PackageManager.FEATURE_LEANBACK)
         || pm.hasSystemFeature(android.content.pm.PackageManager.FEATURE_TELEVISION)
         || pm.hasSystemFeature("android.software.leanback_only"));
+    cachedHardwareTv = detected;
+    return detected;
   }
   private boolean hdmiWasPlugged;
   private final BroadcastReceiver noisy = new BroadcastReceiver() {
@@ -63,16 +86,54 @@ public final class PlaybackService extends Service {
         s.requestPause();
     }
   };
-  private final Runnable update = new Runnable() {
+  private void scheduleUpdate(PlaybackSession s) {
+    if (serviceDestroyed) return;
+    boolean playing = s.engine != null && s.engine.isPlaying();
+    boolean buffering = s.engine != null && s.engine.isBuffering();
+    long delayMs = PlaybackServicePolicy.nextServiceUpdateDelayMs(
+        s.activityAttached, playing, buffering, s.isOpeningNext(), s.hasEnded(), s.hasSleepTimer());
+    long settingsDelayMs = s.pendingSettingsSaveDelayMs();
+    if (settingsDelayMs > 0L && settingsDelayMs < delayMs) {
+      delayMs = settingsDelayMs;
+    }
+    handler.removeCallbacks(update);
+    handler.postDelayed(update, delayMs);
+  }
+  private void runUpdateStep(PlaybackSession s) {
+    if (serviceDestroyed) return;
+    s.pollBackgroundEvents(PlaybackService.this);
+    s.checkSleepTimer();
+    s.refreshPeriodicAudioEffects();
+    s.savePeriodicAsync();
+    refresh(s, false);
+    scheduleUpdate(s);
+  }
+  /** Coalesce activity/session transitions onto one immediate service update without starting an absent service. */
+  private void requestImmediateUpdate() {
+    if (serviceDestroyed) return;
+    if (wakePending.compareAndSet(false, true)) {
+      handler.removeCallbacks(update);
+      handler.post(wakeUpdate);
+    }
+  }
+  private final Runnable wakeUpdate = new Runnable() {
     public void run() {
+      wakePending.set(false);
+      if (serviceDestroyed) return;
       PlaybackSession s = PlaybackSession.current();
       if (s != null) {
-        s.pollBackgroundEvents(PlaybackService.this);
-        s.checkSleepTimer();
-        s.refreshAudioEffects();
-        s.saveAsync();
-        refresh(s);
-        handler.postDelayed(this, 1000);
+        runUpdateStep(s);
+      } else {
+        stopSelf();
+      }
+    }
+  };
+  private final Runnable update = new Runnable() {
+    public void run() {
+      if (serviceDestroyed) return;
+      PlaybackSession s = PlaybackSession.current();
+      if (s != null) {
+        runUpdateStep(s);
       } else
         stopSelf();
     }
@@ -80,6 +141,8 @@ public final class PlaybackService extends Service {
   @Override
   public void onCreate() {
     super.onCreate();
+    serviceDestroyed = false;
+    PlaybackSession.setStateListener(sessionStateListener);
     preferences = new PlaybackStateStore(this).preferences();
     mediaSession = new MediaSession(this, getString(R.string.app_name));
     mediaSession.setCallback(new MediaSession.Callback() {
@@ -87,14 +150,19 @@ public final class PlaybackService extends Service {
         PlaybackSession s = PlaybackSession.current();
         if (s != null) {
           playSession(s);
-          if (PlaybackSession.current() == s && !s.hasEnded()) refresh(s);
+          if (PlaybackSession.current() == s && !s.hasEnded()) {
+            refresh(s, false);
+            scheduleUpdate(s);
+          }
         }
       }
       public void onPause() {
         PlaybackSession s = PlaybackSession.current();
         if (s != null) {
           s.requestPause();
-          refresh(s);
+          s.saveAsync();
+          refresh(s, false);
+          scheduleUpdate(s);
         }
       }
       public void onSeekTo(long p) {
@@ -153,8 +221,10 @@ public final class PlaybackService extends Service {
       stopSelf();
       return START_NOT_STICKY;
     }
-    if (intent != null && "pause".equals(intent.getAction()))
+    if (intent != null && "pause".equals(intent.getAction())) {
       s.requestPause();
+      s.saveAsync();
+    }
     if (intent != null && "play".equals(intent.getAction()))
       playSession(s);
     if (intent != null && "prev".equals(intent.getAction()))
@@ -171,17 +241,18 @@ public final class PlaybackService extends Service {
       }
       return START_NOT_STICKY;
     }
-    refresh(s);
-    handler.removeCallbacks(update);
-    handler.postDelayed(update, 1000);
+    refresh(s, true);
+    scheduleUpdate(s);
     return START_NOT_STICKY;
   }
   private void promoteOpening() {
-    if (Build.VERSION.SDK_INT >= 26)
+    if (Build.VERSION.SDK_INT >= 26) {
+      lastNotificationKey = null;
       startForeground(1, Api26.builder(this)
           .setSmallIcon(android.R.drawable.ic_media_play).setContentTitle(getString(R.string.app_name))
           .setContentText("Opening…").setStyle(new Notification.MediaStyle()
               .setMediaSession(mediaSession.getSessionToken())).build());
+    }
   }
   private static int pendingFlags() {
     return PendingIntent.FLAG_UPDATE_CURRENT
@@ -244,7 +315,8 @@ public final class PlaybackService extends Service {
     } else {
       s.seekExact(requested);
     }
-    refresh(s);
+    refresh(s, false);
+    scheduleUpdate(s);
   }
   private void skipSession(PlaybackSession s, int direction) {
     Uri target = s.adjacent(direction, preferences.getString("repeat", "none"));
@@ -252,40 +324,65 @@ public final class PlaybackService extends Service {
     s.save();
     sendPlayerAction(playerAction(s, target, false, direction > 0 ? 2 : 3));
   }
-  private void refresh(PlaybackSession s) {
-    PendingIntent content=playerAction(s,false);
-    mediaSession.setSessionActivity(content);
+  private void refresh(PlaybackSession s, boolean force) {
     String title = NetworkRequest.sanitizedTitle(s.title);
     String repeat = preferences.getString("repeat", "none");
     boolean hasPrev = s.adjacent(-1, repeat) != null;
     boolean hasNext = s.adjacent(1, repeat) != null;
-    Notification.Builder b = Build.VERSION.SDK_INT >= 26
-        ? Api26.builder(this)
-        : new Notification.Builder(this);
-    Notification.MediaStyle style = new Notification.MediaStyle()
-        .setMediaSession(mediaSession.getSessionToken());
-    if (hasPrev && hasNext) style.setShowActionsInCompactView(0, 1, 2);
-    else if (hasPrev || hasNext) style.setShowActionsInCompactView(0, 1);
-    else style.setShowActionsInCompactView(0);
-    b.setSmallIcon(android.R.drawable.ic_media_play)
-        .setContentTitle(title)
-        .setContentText(s.playbackFailed()?"Playback failed":s.isOpeningNext()?(s.pauseActionAvailable()?"Opening…":"Paused"):s.hasEnded()?"Finished":s.engine.isPlaying() && s.engine.isBuffering() ? "Buffering" : s.engine.isPlaying() ? "Playing" : "Paused")
-        .setContentIntent(content)
-        .setOngoing(s.engine.isPlaying())
-        .setStyle(style);
-    if (hasPrev)
-      b.addAction(android.R.drawable.ic_media_previous, "Previous", action("prev"));
-    b.addAction(
-        s.pauseActionAvailable() ? android.R.drawable.ic_media_pause : android.R.drawable.ic_media_play,
-        s.pauseActionAvailable() ? "Pause" : "Play",s.hasEnded()?playerAction(s,true):action(s.pauseActionAvailable() ? "pause" : "play"));
-    if (hasNext)
-      b.addAction(android.R.drawable.ic_media_next, "Next", action("next"));
-    b.addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", action("stop"));
-    startForeground(1, b.build());
-    mediaSession.setMetadata(new MediaMetadata.Builder()
-            .putString(MediaMetadata.METADATA_KEY_TITLE, title)
-            .putLong(MediaMetadata.METADATA_KEY_DURATION, s.engine.duration())
-            .build());
+    boolean playing = s.engine.isPlaying();
+    boolean buffering = s.engine.isBuffering();
+    boolean failed = s.playbackFailed();
+    boolean openingNext = s.isOpeningNext();
+    boolean ended = s.hasEnded();
+    boolean pauseAction = s.pauseActionAvailable();
+    String contentText = failed ? "Playback failed"
+        : openingNext ? (pauseAction ? "Opening…" : "Paused")
+        : ended ? "Finished"
+        : playing && buffering ? "Buffering"
+        : playing ? "Playing" : "Paused";
+    String sanitizedUri = s.uri == null ? "" : NetworkRequest.sanitizedUri(s.uri.toString());
+    PlaybackServicePolicy.NotificationKey notifKey = new PlaybackServicePolicy.NotificationKey(
+        System.identityHashCode(s), sanitizedUri, s.decoder, title, contentText,
+        playing, hasPrev, hasNext, pauseAction, ended,
+        s.playbackContext.queueSignature());
+    if (force || !notifKey.equals(lastNotificationKey)) {
+      PendingIntent content = playerAction(s, false);
+      mediaSession.setSessionActivity(content);
+      Notification.Builder b = Build.VERSION.SDK_INT >= 26
+          ? Api26.builder(this)
+          : new Notification.Builder(this);
+      Notification.MediaStyle style = new Notification.MediaStyle()
+          .setMediaSession(mediaSession.getSessionToken());
+      if (hasPrev && hasNext) style.setShowActionsInCompactView(0, 1, 2);
+      else if (hasPrev || hasNext) style.setShowActionsInCompactView(0, 1);
+      else style.setShowActionsInCompactView(0);
+      b.setSmallIcon(android.R.drawable.ic_media_play)
+          .setContentTitle(title)
+          .setContentText(contentText)
+          .setContentIntent(content)
+          .setOngoing(playing)
+          .setStyle(style);
+      if (hasPrev)
+        b.addAction(android.R.drawable.ic_media_previous, "Previous", action("prev"));
+      b.addAction(
+          pauseAction ? android.R.drawable.ic_media_pause : android.R.drawable.ic_media_play,
+          pauseAction ? "Pause" : "Play",
+          ended ? playerAction(s, true) : action(pauseAction ? "pause" : "play"));
+      if (hasNext)
+        b.addAction(android.R.drawable.ic_media_next, "Next", action("next"));
+      b.addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", action("stop"));
+      startForeground(1, b.build());
+      lastNotificationKey = notifKey;
+    }
+    long durationMs = s.engine.duration();
+    PlaybackServicePolicy.MetadataKey metaKey = new PlaybackServicePolicy.MetadataKey(title, durationMs);
+    if (force || !metaKey.equals(lastMetadataKey)) {
+      mediaSession.setMetadata(new MediaMetadata.Builder()
+              .putString(MediaMetadata.METADATA_KEY_TITLE, title)
+              .putLong(MediaMetadata.METADATA_KEY_DURATION, durationMs)
+              .build());
+      lastMetadataKey = metaKey;
+    }
     long actions = PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE
         | PlaybackState.ACTION_PLAY_PAUSE | PlaybackState.ACTION_SEEK_TO
         | PlaybackState.ACTION_FAST_FORWARD | PlaybackState.ACTION_REWIND
@@ -294,14 +391,30 @@ public final class PlaybackService extends Service {
       actions |= PlaybackState.ACTION_SKIP_TO_NEXT;
     if (hasPrev)
       actions |= PlaybackState.ACTION_SKIP_TO_PREVIOUS;
-    mediaSession.setPlaybackState(new PlaybackState.Builder()
-            .setActions(actions)
-            .setState(
-                s.playbackFailed()?PlaybackState.STATE_ERROR:s.isOpeningNext()?(s.pauseActionAvailable()?PlaybackState.STATE_BUFFERING:PlaybackState.STATE_PAUSED):s.hasEnded()?PlaybackState.STATE_STOPPED:s.engine.isPlaying() && s.engine.isBuffering() ? PlaybackState.STATE_BUFFERING
-                    : s.engine.isPlaying() ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED,
-                s.position(), (float) (s.temporaryPlaybackSpeed > 0
-                    ? s.temporaryPlaybackSpeed : s.state.playbackSpeed))
-            .build());
+    int stateCode = failed ? PlaybackState.STATE_ERROR
+        : openingNext ? (pauseAction ? PlaybackState.STATE_BUFFERING : PlaybackState.STATE_PAUSED)
+        : ended ? PlaybackState.STATE_STOPPED
+        : playing && buffering ? PlaybackState.STATE_BUFFERING
+        : playing ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED;
+    long posMs = s.position();
+    float speed = (float) (s.temporaryPlaybackSpeed > 0
+        ? s.temporaryPlaybackSpeed : s.state.playbackSpeed);
+    long nowElapsedMs = SystemClock.elapsedRealtime();
+    if (PlaybackServicePolicy.shouldUpdatePlaybackState(
+        hasPlaybackState, lastPlaybackStateCode, lastPlaybackActions,
+        lastPlaybackPositionMs, lastPlaybackSpeed, lastPlaybackStateElapsedMs,
+        stateCode, actions, posMs, speed, nowElapsedMs, force)) {
+      mediaSession.setPlaybackState(new PlaybackState.Builder()
+              .setActions(actions)
+              .setState(stateCode, posMs, speed)
+              .build());
+      hasPlaybackState = true;
+      lastPlaybackStateCode = stateCode;
+      lastPlaybackActions = actions;
+      lastPlaybackPositionMs = posMs;
+      lastPlaybackSpeed = speed;
+      lastPlaybackStateElapsedMs = nowElapsedMs;
+    }
   }
   @Override
   public IBinder onBind(Intent intent) {
@@ -339,6 +452,9 @@ public final class PlaybackService extends Service {
   }
   @Override
   public void onDestroy() {
+    serviceDestroyed = true;
+    PlaybackSession.clearStateListener(sessionStateListener);
+    wakePending.set(false);
     handler.removeCallbacksAndMessages(null);
     unregisterReceiver(noisy);
     preferences.unregisterOnSharedPreferenceChangeListener(preferenceListener);

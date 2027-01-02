@@ -22,6 +22,26 @@ public final class PlaybackContext {
         return java.util.Collections.unmodifiableList(new ArrayList<>(queue));
     }
 
+    public int queueSize() {
+        return queue.size();
+    }
+
+    public String queueItem(int index) {
+        return queue.get(index);
+    }
+
+    /** Zero-allocation order-sensitive signature matching PlaybackServicePolicy.queueSignature(). */
+    public int queueSignature() {
+        int n = queue.size();
+        if (n == 0) return 0;
+        int h = n;
+        for (int i = 0; i < n; i++) {
+            String item = queue.get(i);
+            h = 31 * h + (item == null ? 0 : item.hashCode());
+        }
+        return h;
+    }
+
     public void setQueue(List<String> items) {
         queue.clear();
         if (items == null) return;

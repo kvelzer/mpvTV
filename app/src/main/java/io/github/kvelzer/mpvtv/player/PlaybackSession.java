@@ -10,19 +10,39 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import io.github.kvelzer.mpvtv.core.PlaybackServicePolicy;
 import io.github.kvelzer.mpvtv.core.PlaybackStateStore;
 import io.github.kvelzer.mpvtv.core.AudioEffects;
 import io.github.kvelzer.mpvtv.core.SeekTarget;
 import io.github.kvelzer.mpvtv.core.DirectoryMutationGuard;
 /** Single app session retained across activity recreation and background playback. */
 public final class PlaybackSession {
-  private static final ExecutorService TEARDOWN = Executors.newSingleThreadExecutor(r -> {
-    Thread t = new Thread(r, "mpvtv-session-teardown");
-    t.setDaemon(true);
-    return t;
-  });
+  /** Listener registered only while PlaybackService is alive; never starts an absent service. */
+  public interface StateListener {
+    void onPlaybackStateChanged(PlaybackSession session);
+  }
+  private static volatile StateListener stateListener;
+  public static void setStateListener(StateListener listener) {
+    stateListener = listener;
+  }
+  public static void clearStateListener(StateListener listener) {
+    if (stateListener == listener) stateListener = null;
+  }
+  private static final ExecutorService TEARDOWN = createTeardownExecutor();
+  private static ExecutorService createTeardownExecutor() {
+    ThreadPoolExecutor exec = new ThreadPoolExecutor(1, 1, 15L, TimeUnit.SECONDS,
+        new LinkedBlockingQueue<Runnable>(), r -> {
+          Thread t = new Thread(r, "mpvtv-session-teardown");
+          t.setDaemon(true);
+          return t;
+        });
+    exec.allowCoreThreadTimeOut(true);
+    return exec;
+  }
   private static PlaybackSession current;
   private static Future<?> pendingTeardown;
   public MediaEngine engine;
@@ -36,12 +56,66 @@ public final class PlaybackSession {
   private final Context context;
   private final DirectoryMutationGuard.SessionLease directoryLease;
   public AudioEffects.State audioEffects;
+  private AudioEffects.State appliedAudioState;
   private String appliedAudioFilters;
   public double temporaryPlaybackSpeed;
   private boolean trackingPosition;
   private boolean ended;
   private long sleepDeadline;
+  private boolean hasSavedSnapshot;
+  private String lastSavedUri;
+  private long lastSavedPosMs;
+  private long lastSavedElapsedMs;
+  private long lastSavedSettingsFingerprint;
+  private long pendingSettingsFingerprint;
+  private long lastSettingsChangeElapsedMs;
   public volatile boolean activityAttached;
+
+  private void notifyStateChanged() {
+    StateListener listener = stateListener;
+    if (listener != null) listener.onPlaybackStateChanged(this);
+  }
+  public void setActivityAttached(boolean attached) {
+    if (activityAttached != attached) {
+      activityAttached = attached;
+      notifyStateChanged();
+    }
+  }
+  /** Wake an already-active PlaybackService immediately on activity-local transport transitions. */
+  public void notifyPlaybackTransition() {
+    notifyStateChanged();
+  }
+  /**
+   * Record a user setting mutation (speed, offsets, zoom/aspect, A-B repeat, tracks, etc.)
+   * and wake any active PlaybackService so MediaSession stays fresh while disk persistence
+   * coalesces rapid slider/repeat edits via SETTINGS_SAVE_DEBOUNCE_MS.
+   */
+  public void notifySettingsChanged() {
+    if (state != null) {
+      long fp = state.settingsFingerprint();
+      long now = android.os.SystemClock.elapsedRealtime();
+      if (fp != pendingSettingsFingerprint || fp != lastSavedSettingsFingerprint) {
+        pendingSettingsFingerprint = fp;
+        lastSettingsChangeElapsedMs = now;
+      }
+    }
+    notifyStateChanged();
+  }
+  /**
+   * Remaining milliseconds until a debounced settings-only checkpoint should run,
+   * 0 when settings are clean, or -1 when dirty and ready to persist now.
+   */
+  public long pendingSettingsSaveDelayMs() {
+    if (engine == null || ended || !trackingPosition || !engine.isReady() || state == null) return 0L;
+    long fp = state.settingsFingerprint();
+    long now = android.os.SystemClock.elapsedRealtime();
+    if (fp != pendingSettingsFingerprint) {
+      pendingSettingsFingerprint = fp;
+      lastSettingsChangeElapsedMs = now;
+    }
+    return PlaybackServicePolicy.settingsSaveActionMs(
+        hasSavedSnapshot, lastSavedSettingsFingerprint, fp, lastSettingsChangeElapsedMs, now);
+  }
   private PlaybackSession(Context c, Uri uri, String title, String decoder, io.github.kvelzer.mpvtv.core.NetworkRequest request,
       DirectoryMutationGuard.SessionLease directoryLease) {
     this.directoryLease = directoryLease;
@@ -270,6 +344,7 @@ public final class PlaybackSession {
       pausedEnd = accepted && terminal;
     } finally {
       if (!accepted) cancelSeek();
+      else notifyStateChanged();
     }
   }
 
@@ -289,17 +364,48 @@ public final class PlaybackSession {
 
   public void save() { save(false); }
   public void saveAsync() { save(true); }
+  /**
+   * Periodic background checkpoint called by PlaybackService. Skips redundant flash writes
+   * while paused with unchanged position and throttles active playback checkpoints to 5 s,
+   * while explicit save()/saveAsync() callers continue persisting immediately.
+   */
+  public void savePeriodicAsync() {
+    if (engine == null || ended || !trackingPosition || !engine.isReady() || uri == null) return;
+    long pos = position();
+    long now = android.os.SystemClock.elapsedRealtime();
+    String curUri = uri.toString();
+    boolean posDirty = PlaybackServicePolicy.shouldSavePeriodic(
+        hasSavedSnapshot, lastSavedUri, lastSavedPosMs, lastSavedElapsedMs,
+        curUri, pos, engine.isPlaying(), now);
+    long settingsAction = pendingSettingsSaveDelayMs();
+    if (!posDirty && settingsAction >= 0L) {
+      return;
+    }
+    saveAt(pos, now, true);
+  }
   private void save(boolean asynchronous) {
     if (engine != null && !ended && trackingPosition && engine.isReady()) {
-      state.positionMs = position();
-      state.lastWatchMs = System.currentTimeMillis();
-      store.savePlayback(uri,state,asynchronous);
+      saveAt(position(), android.os.SystemClock.elapsedRealtime(), asynchronous);
+    }
+  }
+  private void saveAt(long pos, long nowElapsedMs, boolean asynchronous) {
+    state.positionMs = pos;
+    state.lastWatchMs = System.currentTimeMillis();
+    long fp = state.settingsFingerprint();
+    if (store.savePlayback(uri, state, asynchronous)) {
+      hasSavedSnapshot = true;
+      lastSavedUri = uri == null ? null : uri.toString();
+      lastSavedPosMs = pos;
+      lastSavedElapsedMs = nowElapsedMs;
+      lastSavedSettingsFingerprint = fp;
+      pendingSettingsFingerprint = fp;
     }
   }
   public boolean canReattach() {
     return engine != null && engine.isReady() && trackingPosition && store.isCurrentState(state);
   }
   public boolean hasEnded() { return ended; }
+  public boolean hasSleepTimer() { return sleepDeadline > 0L; }
   public boolean updateAudioEffects(AudioEffects.State next) {
     if (!(engine instanceof MpvEngine) || !engine.isReady()) return false;
     String filters = audioFilters(next);
@@ -307,16 +413,34 @@ public final class PlaybackSession {
         && !((MpvEngine) engine).setAudioFilters(filters)) return false;
     appliedAudioFilters = filters;
     audioEffects = next.copy();
+    appliedAudioState = audioEffects.copy();
     AudioEffects.save(store.preferences(), audioEffects);
     return true;
   }
   public boolean refreshAudioEffects() {
     if (!(engine instanceof MpvEngine) || !engine.isReady()) return false;
+    if (appliedAudioFilters != null && appliedAudioState != null
+        && audioEffects.stereo == 0 && audioEffects.sameSettings(appliedAudioState)) {
+      return true;
+    }
     String filters = audioFilters(audioEffects);
-    if (filters.equals(appliedAudioFilters)) return true;
+    if (filters.equals(appliedAudioFilters)) {
+      appliedAudioState = audioEffects.copy();
+      return true;
+    }
     if (!((MpvEngine) engine).setAudioFilters(filters)) return false;
     appliedAudioFilters = filters;
+    appliedAudioState = audioEffects.copy();
     return true;
+  }
+  /** Periodic service tick audio-effect refresh: avoid sticky headset Binder queries while paused. */
+  public boolean refreshPeriodicAudioEffects() {
+    if (!(engine instanceof MpvEngine) || !engine.isReady()) return false;
+    if (!engine.isPlaying() && appliedAudioFilters != null
+        && appliedAudioState != null && audioEffects.sameSettings(appliedAudioState)) {
+      return true;
+    }
+    return refreshAudioEffects();
   }
   private String audioFilters(AudioEffects.State value) {
     if (value.stereo == 0) return AudioEffects.filters(value, false, false);
@@ -342,14 +466,22 @@ public final class PlaybackSession {
     openingNext = backgroundError = false;
     if (resetPlayIntent) playWhenReady = true;
     appliedAudioFilters = null;
+    appliedAudioState = null;
+    hasSavedSnapshot = false;
+    lastSavedSettingsFingerprint = 0L;
+    pendingSettingsFingerprint = 0L;
     trackingPosition = false;
   }
   public void beginPlayback() {
     ended = false;
     trackingPosition = true;
+    if (state != null) {
+      pendingSettingsFingerprint = state.settingsFingerprint();
+    }
   }
   public void setSleepTimer(int minutes) {
     sleepDeadline = minutes <= 0 ? 0 : android.os.SystemClock.elapsedRealtime() + minutes * 60000L;
+    notifyStateChanged();
   }
   public boolean checkSleepTimer() {
     if (sleepDeadline > 0 && android.os.SystemClock.elapsedRealtime() >= sleepDeadline) {
@@ -366,12 +498,16 @@ public final class PlaybackSession {
   public void completed(boolean continuing) {
     cancelSeek();
     trackingPosition = false;
+    hasSavedSnapshot = false;
+    lastSavedSettingsFingerprint = 0L;
+    pendingSettingsFingerprint = 0L;
     ended = true;
     playWhenReady = continuing;
     if (focus != null) focus.pauseRequested();
     store.saveCompleted(uri,state);
     state.positionMs = 0;
     if(!continuing){state.repeatA = -1;state.repeatB = -1;}
+    notifyStateChanged();
   }
   private boolean openingNext, playWhenReady = true, backgroundError;
   private long nextPosition;
@@ -411,13 +547,20 @@ public final class PlaybackSession {
     return adjacent(forward ? 1 : -1, "none");
   }
   public Uri adjacent(int direction, String repeat) {
-    List<String> items = playbackContext.items();
-    if (uri == null || items.size() < 2) return null;
-    int index = items.indexOf(uri.toString());
+    int size = playbackContext.queueSize();
+    if (uri == null || size < 2) return null;
+    String active = uri.toString();
+    int index = -1;
+    for (int i = 0; i < size; i++) {
+      if (active.equals(playbackContext.queueItem(i))) {
+        index = i;
+        break;
+      }
+    }
     if (index < 0) {
-      String safe = io.github.kvelzer.mpvtv.core.NetworkRequest.sanitizedUri(uri.toString());
-      for (int i = 0; i < items.size(); i++) {
-        if (!safe.equals(io.github.kvelzer.mpvtv.core.NetworkRequest.sanitizedUri(items.get(i)))) continue;
+      String safe = io.github.kvelzer.mpvtv.core.NetworkRequest.sanitizedUri(active);
+      for (int i = 0; i < size; i++) {
+        if (!safe.equals(io.github.kvelzer.mpvtv.core.NetworkRequest.sanitizedUri(playbackContext.queueItem(i)))) continue;
         index = i;
         break;
       }
@@ -425,12 +568,12 @@ public final class PlaybackSession {
     // An unmatched active URI must not turn Next into an implicit first item.
     if (index < 0) return null;
     int target = index + direction;
-    if ("shuffle".equals(repeat)) target = new java.util.Random().nextInt(items.size());
-    if (target < 0 || target >= items.size()) {
+    if ("shuffle".equals(repeat)) target = new java.util.Random().nextInt(size);
+    if (target < 0 || target >= size) {
       if (!"all".equals(repeat)) return null;
-      target = (target + items.size()) % items.size();
+      target = (target + size) % size;
     }
-    return Uri.parse(items.get(target));
+    return Uri.parse(playbackContext.queueItem(target));
   }
   public boolean isOpeningNext() { return openingNext; }
   public boolean playWhenReady() { return playWhenReady; }
@@ -441,10 +584,12 @@ public final class PlaybackSession {
   public void requestPlay() {
     playWhenReady = true;
     if (!openingNext && engine != null) engine.play();
+    notifyStateChanged();
   }
   public void requestPause() {
     playWhenReady = false;
     if (engine != null) engine.pause();
+    notifyStateChanged();
   }
   private void backgroundFailure() {
     openingNext = playWhenReady = trackingPosition = false;

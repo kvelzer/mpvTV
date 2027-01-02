@@ -34,7 +34,8 @@ public final class MpvEngine implements MediaEngine {
   }
   private final Context context;
   private final SubtitleInput subtitleInput;
-  private final List<ParcelFileDescriptor> descriptors = new ArrayList<>();
+  private final io.github.kvelzer.mpvtv.core.BorrowedDescriptorRegistry<ParcelFileDescriptor> descriptors =
+      new io.github.kvelzer.mpvtv.core.BorrowedDescriptorRegistry<>();
   private final Map<String, Integer> externalSubtitles = new LinkedHashMap<>();
   private final Map<Integer, String> subtitleNames = new LinkedHashMap<>();
   private final Map<String, String> appliedSubtitleOptions = new java.util.HashMap<>();
@@ -91,6 +92,7 @@ public final class MpvEngine implements MediaEngine {
     if(!AVAILABLE||cancel.cancelled()||!("file".equals(scheme)||"content".equals(scheme)))return null;
     MpvEngine engine=new MpvEngine(context,"SW");
     try{
+      engine.disableNetworkCache();
       String[][] options={{"vo","null"},{"ao","null"},{"vid","no"},{"audio","no"},{"sid","no"},
           {"sub-auto","no"},{"hwdec","no"},{"pause","yes"},{"cache","no"},
           {"access-references","no"},{"network-timeout","2"},
@@ -141,6 +143,7 @@ public final class MpvEngine implements MediaEngine {
     java.io.FileDescriptor upper = null;
     try {
       engine = new MpvEngine(context, "SW");
+      engine.disableNetworkCache();
       engine.inspectionDescriptor = true;
       // Select audio before demuxing: a pipe cannot rewind to a track enabled later.
       // Disable video decoding so inspecting large 4K HEVC files never decodes frames on CPU.
@@ -192,11 +195,12 @@ public final class MpvEngine implements MediaEngine {
     return details.withFileInfo(before!=null && before.sameObservation(after) ? after : null);
   }
   private io.github.kvelzer.mpvtv.core.MediaDetails.FileInfo inspectionFile(java.io.File supplied) {
-    if(supplied==null || inspectionSubrange || descriptors.size()!=1)return null;
+    ParcelFileDescriptor sole = descriptors.soleActive();
+    if(supplied==null || inspectionSubrange || sole==null)return null;
     try {
       java.io.File file=supplied.getCanonicalFile();
       android.system.StructStat path=android.system.Os.stat(file.getPath());
-      android.system.StructStat fd=android.system.Os.fstat(descriptors.get(0).getFileDescriptor());
+      android.system.StructStat fd=android.system.Os.fstat(sole.getFileDescriptor());
       if(!android.system.OsConstants.S_ISREG(path.st_mode) || !android.system.OsConstants.S_ISREG(fd.st_mode)
           || path.st_dev!=fd.st_dev || path.st_ino!=fd.st_ino || path.st_size!=fd.st_size || path.st_mtime!=fd.st_mtime)return null;
       long modified=fd.st_mtime>0 ? Math.min(Long.MAX_VALUE/1000,fd.st_mtime)*1000 : 0;
@@ -721,6 +725,39 @@ public final class MpvEngine implements MediaEngine {
   private void stopDiskMonitor() {
     cacheTracker.stopPeriodic();
   }
+  /** Stop background disk-cache monitoring when playback reaches terminal EOF. */
+  public void onPlaybackEnded() {
+    stopDiskMonitor();
+  }
+  private long directLongOrDefault(String name, long fallback) {
+    try {
+      String value = get(name);
+      return value == null ? fallback : Long.parseLong(value.trim());
+    } catch (Exception ex) {
+      return fallback;
+    }
+  }
+  private static void closeDescriptorQuietly(ParcelFileDescriptor fd) {
+    if (fd != null) {
+      try { fd.close(); } catch (Exception ignored) { }
+    }
+  }
+  /**
+   * Non-blocking teardown-barrier reclamation for retired fd:// descriptors.
+   * Never closes descriptors while libmpv's core thread may still hold the old stream;
+   * fails closed (closes nothing) whenever mpctx->filename is still non-null on an old entry.
+   */
+  private void reclaimRetiredDescriptorsIfSafe() {
+    if (!descriptors.hasRetired() || handle == 0 || !initialized) return;
+    String currentPath = get("path");
+    long playingPos = directLongOrDefault("playlist-playing-pos", -1L);
+    long playingId = playingPos >= 0L ? directLongOrDefault("playlist/" + playingPos + "/id", 0L) : 0L;
+    long playlistCount = directLongOrDefault("playlist/count", -1L);
+    long firstQueuedId = playlistCount > 0L ? directLongOrDefault("playlist/0/id", 0L) : 0L;
+    long safeBefore = io.github.kvelzer.mpvtv.core.BorrowedDescriptorRegistry
+        .computeSafeReclaimBeforeEntryId(currentPath, playingId, playlistCount, firstQueuedId);
+    descriptors.reclaimSafe(safeBefore);
+  }
   /**
    * Apply a temporary per-stream network buffer size live without reloading the stream or
    * mutating SharedPreferences. Pass requestedMb <= 0 to reset to the global default.
@@ -1006,7 +1043,15 @@ public final class MpvEngine implements MediaEngine {
         + " first_error=" + first + " mode=" + mode + " has_surface=" + (surface != null));
     throw new IllegalStateException(failure);
   }
-  private String input(Uri uri) throws Exception {
+  private static final class PreparedInput {
+    final String path;
+    final ParcelFileDescriptor borrowedFd;
+    PreparedInput(String path, ParcelFileDescriptor borrowedFd) {
+      this.path = path;
+      this.borrowedFd = borrowedFd;
+    }
+  }
+  private PreparedInput prepareInput(Uri uri) throws Exception {
     inspectionSubrange=false;
     if ("content".equals(uri.getScheme())) {
       try (android.content.res.AssetFileDescriptor asset=context.getContentResolver().openAssetFileDescriptor(uri,"r")) {
@@ -1016,31 +1061,37 @@ public final class MpvEngine implements MediaEngine {
             || length<0 && start!=0 || length>=0 && start>Long.MAX_VALUE-length)
           throw new java.io.IOException("Invalid media region");
         ParcelFileDescriptor fd=ParcelFileDescriptor.dup(asset.getFileDescriptor());
-        descriptors.add(fd);
-        boolean regularFile;
+        boolean transferred = false;
         try {
-          regularFile = android.system.OsConstants.S_ISREG(
-              android.system.Os.fstat(fd.getFileDescriptor()).st_mode);
-        } catch (android.system.ErrnoException e) {
-          regularFile = false;
-        }
-        if(length>=0) {
-          if (regularFile) {
-            long token=nativeSetRegion(handle,fd.getFd(),start,length);
-            if(token<=0)throw new java.io.IOException("Cannot open bounded media region");
-            inspectionSubrange=true;
-            return "mpvtv-region://"+token;
+          boolean regularFile;
+          try {
+            regularFile = android.system.OsConstants.S_ISREG(
+                android.system.Os.fstat(fd.getFileDescriptor()).st_mode);
+          } catch (android.system.ErrnoException e) {
+            regularFile = false;
           }
-          if (start != 0)
-            throw new java.io.IOException("Cannot seek non-regular media stream");
+          if(length>=0) {
+            if (regularFile) {
+              // nativeSetRegion() dups fd via F_DUPFD_CLOEXEC; close Java PFD immediately.
+              long token=nativeSetRegion(handle,fd.getFd(),start,length);
+              if(token<=0)throw new java.io.IOException("Cannot open bounded media region");
+              inspectionSubrange=true;
+              return new PreparedInput("mpvtv-region://"+token, null);
+            }
+            if (start != 0)
+              throw new java.io.IOException("Cannot seek non-regular media stream");
+          }
+          transferred = true;
+          return new PreparedInput("fd://"+fd.getFd(), fd);
+        } finally {
+          if (!transferred) closeDescriptorQuietly(fd);
         }
-        return "fd://"+fd.getFd();
       }
     }
     if(inspectionDescriptor && "file".equals(uri.getScheme())) {
       ParcelFileDescriptor fd=context.getContentResolver().openFileDescriptor(uri,"r");
       if(fd==null)throw new java.io.IOException("Cannot open media URI");
-      descriptors.add(fd);return "fd://"+fd.getFd();
+      return new PreparedInput("fd://"+fd.getFd(), fd);
     }
     if ("mpvtv-region".equalsIgnoreCase(uri.getScheme())) throw new java.io.IOException("Reserved media scheme");
     if (!io.github.kvelzer.mpvtv.core.NetworkRequest.isAllowedScheme(uri.getScheme()))
@@ -1060,9 +1111,9 @@ public final class MpvEngine implements MediaEngine {
             || canonical.startsWith(canonicalData + "/databases"))
           throw new java.io.IOException("Restricted application path");
       }
-      return canonical;
+      return new PreparedInput(canonical, null);
     }
-    return uri.toString();
+    return new PreparedInput(uri.toString(), null);
   }
   @Override public synchronized void setPlaybackGate(PlaybackGate gate) {
     if (initialized) throw new IllegalStateException("Set playback admission before initialization");
@@ -1093,10 +1144,16 @@ public final class MpvEngine implements MediaEngine {
     }
     command("stop");
     stopDiskMonitor();
+    final long newEpoch;
     synchronized (pollLock) {
       eventState.beginTransition("Opening");
+      newEpoch = eventState.epoch();
       drainStaleEventsLocked();
     }
+    // Never close borrowed fd:// descriptors eagerly after cmd_stop (PT_STOP is async).
+    // Retire prior active descriptors and reclaim only those provably finished by mpv's core.
+    descriptors.retireActive();
+    reclaimRetiredDescriptorsIfSafe();
     synchronized (cacheControlLock) {
       loadGeneration++;
       bufferUpdateGeneration++;
@@ -1120,11 +1177,6 @@ public final class MpvEngine implements MediaEngine {
     String lavfOpts = io.github.kvelzer.mpvtv.core.NetworkRequest.streamOptions(isHttp, origin);
     if (nativeSet(handle, "stream-lavf-o", lavfOpts) < 0)
       throw new java.io.IOException("Cannot scope HTTP headers");
-    for (ParcelFileDescriptor fd : descriptors) try {
-        fd.close();
-      } catch (Exception ignored) {
-      }
-    descriptors.clear();
     if(nativeSetRegion(handle,-1,0,0)<0)throw new java.io.IOException("Cannot clear prior media region");
     externalSubtitles.clear();
     subtitleNames.clear();
@@ -1143,10 +1195,22 @@ public final class MpvEngine implements MediaEngine {
     } else {
       set("audio-channels", "auto-safe");
     }
-    if (command("loadfile", input(uri), "replace") < 0) {
+    PreparedInput resolved;
+    try {
+      resolved = prepareInput(uri);
+    } catch (Exception ex) {
       stopDiskMonitor();
+      if (handle != 0) nativeSetRegion(handle, -1, 0, 0);
+      throw ex;
+    }
+    if (command("loadfile", resolved.path, "replace") < 0) {
+      stopDiskMonitor();
+      closeDescriptorQuietly(resolved.borrowedFd);
+      if (handle != 0) nativeSetRegion(handle, -1, 0, 0);
       throw new java.io.IOException(eventState.status());
     }
+    long entryId = directLongOrDefault("playlist/0/id", 0L);
+    descriptors.beginActiveEntry(newEpoch, entryId, resolved.borrowedFd);
   }
   private void applyDemuxerCachePolicy(boolean isNet) {
     boolean is64 = io.github.kvelzer.mpvtv.core.BufferPolicy.is64BitProcess();
@@ -1221,7 +1285,13 @@ public final class MpvEngine implements MediaEngine {
       set("mute", "yes");
       set("pause", "yes");
       command("stop");
+      nativeSetRegion(handle, -1, 0, 0);
     }
+    // cmd_stop() is asynchronous (PT_STOP only); never close borrowed fd:// descriptors eagerly.
+    // Retire active descriptors and reclaim only if mpv's core has already finished teardown;
+    // any remaining descriptors are closed strictly after nativeDestroy() in release().
+    descriptors.retireActive();
+    reclaimRetiredDescriptorsIfSafe();
     synchronized (pollLock) {
       eventState.beginTransition(null);
       drainStaleEventsLocked();
@@ -1528,9 +1598,13 @@ public final class MpvEngine implements MediaEngine {
       return;
     }
     // Legacy text is converted on the worker before entering the native engine.
-    if (command("sub-add", input(prepared), select ? "select" : "auto",
-            title == null ? "Subtitle" : title) < 0)
+    PreparedInput resolved = prepareInput(prepared);
+    if (command("sub-add", resolved.path, select ? "select" : "auto",
+            title == null ? "Subtitle" : title) < 0) {
+      closeDescriptorQuietly(resolved.borrowedFd);
       throw new java.io.IOException("Could not load subtitle: " + title);
+    }
+    descriptors.attachToActive(resolved.borrowedFd);
     int count;
     try { count = Math.min(1024, Math.max(0, Integer.parseInt(get("track-list/count")))); }
     catch (Exception ex) { count = 0; }
@@ -1660,8 +1734,12 @@ public final class MpvEngine implements MediaEngine {
   }
   @Override
   public synchronized void addAudio(Uri uri) throws Exception {
-    if (command("audio-add", input(uri), "select") < 0)
+    PreparedInput resolved = prepareInput(uri);
+    if (command("audio-add", resolved.path, "select") < 0) {
+      closeDescriptorQuietly(resolved.borrowedFd);
       throw new java.io.IOException("External audio could not be loaded");
+    }
+    descriptors.attachToActive(resolved.borrowedFd);
     eventState.invalidateTracks();
   }
   @Override
@@ -1764,7 +1842,16 @@ public final class MpvEngine implements MediaEngine {
       }
       if (cacheProperties) syncObserved();
       String accepted = eventState.applyPolledEvent(epochBefore, event);
-      if (accepted != null && accepted.startsWith("error:")) {
+      if ("file-loaded".equals(accepted)) {
+        reclaimRetiredDescriptorsIfSafe();
+      } else if ("end-file".equals(accepted)) {
+        stopDiskMonitor();
+        descriptors.retireActiveIfEpoch(epochBefore);
+        reclaimRetiredDescriptorsIfSafe();
+      } else if (accepted != null && accepted.startsWith("error:")) {
+        stopDiskMonitor();
+        descriptors.retireActiveIfEpoch(epochBefore);
+        reclaimRetiredDescriptorsIfSafe();
         io.github.kvelzer.mpvtv.core.DiagnosticLog.event(context, "MpvEngine", "event=" + accepted);
       }
       return accepted;
@@ -1784,10 +1871,6 @@ public final class MpvEngine implements MediaEngine {
     try {
       if (handle != 0) { nativeDestroy(handle); handle = 0; }
     } finally { lifetime.writeLock().unlock(); }
-    for (ParcelFileDescriptor fd : descriptors) try {
-        fd.close();
-      } catch (Exception ignored) {
-      }
-    descriptors.clear();
+    descriptors.closeAllAfterDestroy();
   }
 }

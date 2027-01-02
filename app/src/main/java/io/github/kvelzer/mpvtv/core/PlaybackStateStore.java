@@ -84,6 +84,67 @@ public final class PlaybackStateStore {
         public final List<String> selectedSubtitleKeys = new ArrayList<>();
         public final List<String> loadedSubtitleUris = new ArrayList<>();
         public final Map<String, String> subtitleCompanions = new LinkedHashMap<>();
+
+        /**
+         * Fast, zero-allocation deterministic fingerprint over all persisted settings fields
+         * (excluding positionMs, lastWatchMs, finishedMs, fileTimeOverrideMs, expiresMs, watched,
+         * and historyGeneration) so paused user setting changes trigger a debounced checkpoint
+         * while unchanged paused state performs zero flash writes.
+         */
+        public long settingsFingerprint() {
+            long h = 0xcbf29ce484222325L;
+            h = mix(h, videoProcessing);
+            h = mix(h, decodeMode);
+            h = mix(h, decodeOptions);
+            h = mix(h, audioTrack);
+            h = mix(h, videoTrack);
+            h = mix(h, audioOffsetMs);
+            h = mixString(h, externalAudioUri);
+            h = mix(h, subtitleSyncMs);
+            h = mix(h, Double.doubleToLongBits(subtitleSpeed));
+            h = mix(h, Double.doubleToLongBits(playbackSpeed));
+            h = mix(h, zoomMode);
+            h = mix(h, zoomWidth);
+            h = mix(h, zoomHeight);
+            h = mix(h, panX);
+            h = mix(h, panY);
+            h = mix(h, Float.floatToIntBits(aspectH));
+            h = mix(h, Float.floatToIntBits(aspectV));
+            h = mix(h, repeatA);
+            h = mix(h, repeatB);
+            h = mix(h, subtitleSelectionSet ? 1L : 0L);
+            h = mix(h, subtitlesVisible ? 1L : 0L);
+            h = mixStrings(h, enabledSubtitleUris);
+            h = mixStrings(h, selectedSubtitleKeys);
+            h = mixStrings(h, loadedSubtitleUris);
+            h = mix(h, subtitleCompanions.size());
+            for (Map.Entry<String, String> entry : subtitleCompanions.entrySet()) {
+                h = mixString(h, entry.getKey());
+                h = mixString(h, entry.getValue());
+            }
+            return h;
+        }
+
+        private static long mix(long h, long v) {
+            return (h ^ v) * 0x100000001b3L;
+        }
+
+        private static long mixString(long h, String s) {
+            if (s == null) return mix(h, -1L);
+            h = mix(h, s.length());
+            for (int i = 0; i < s.length(); i++) {
+                h = mix(h, s.charAt(i));
+            }
+            return h;
+        }
+
+        private static long mixStrings(long h, List<String> list) {
+            h = mix(h, list.size());
+            for (int i = 0; i < list.size(); i++) {
+                h = mixString(h, list.get(i));
+            }
+            return h;
+        }
     }
 
     public synchronized State read(Uri uri) {
@@ -185,6 +246,11 @@ public final class PlaybackStateStore {
             if (!directoryGuard.pending()) states.edit().remove(prefKey).apply();
             return MarkerState.EMPTY;
         }
+    }
+
+    /** Release the in-memory raw JSON marker cache under memory pressure without mutating storage. */
+    public synchronized void clearCache() {
+        markerCache.clear();
     }
     private State readSnapshot(Uri uri) {
         String value = states.getString(key(uri), null);

@@ -32,6 +32,16 @@ public final class AudioEffects {
       System.arraycopy(custom, 0, out.custom, 0, 5);
       return out;
     }
+    public boolean sameSettings(State other) {
+      if (other == null) return false;
+      return enabled == other.enabled
+          && nightMode == other.nightMode
+          && bass == other.bass
+          && virtualizer == other.virtualizer
+          && reverb == other.reverb
+          && stereo == other.stereo
+          && java.util.Arrays.equals(bands, other.bands);
+    }
     public void selectPreset(int value) {
       preset = clamp(value, 0, PRESETS.length - 1);
       System.arraycopy(preset == 0 ? custom : CURVES[preset], 0, bands, 0, 5);

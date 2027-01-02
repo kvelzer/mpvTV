@@ -62,10 +62,12 @@ mkdir -p "$test_dir"
 "$java_dir/bin/javac" -encoding UTF-8 -source 8 -target 8 -bootclasspath "$core_lambda_stubs:$android_jar" \
     -d "$test_dir" \
     "$project_dir/app/src/main/java/io/github/kvelzer/mpvtv/core/BufferPolicy.java" \
+    "$project_dir/app/src/main/java/io/github/kvelzer/mpvtv/core/BorrowedDescriptorRegistry.java" \
     "$project_dir/app/src/main/java/io/github/kvelzer/mpvtv/core/SeekTarget.java" \
     "$project_dir/app/src/main/java/io/github/kvelzer/mpvtv/core/ObservedPlaybackState.java" \
     "$project_dir/app/src/main/java/io/github/kvelzer/mpvtv/core/CacheStateTracker.java" \
-    "$project_dir/app/src/main/java/io/github/kvelzer/mpvtv/core/PlaybackEventState.java"
+    "$project_dir/app/src/main/java/io/github/kvelzer/mpvtv/core/PlaybackEventState.java" \
+    "$project_dir/app/src/main/java/io/github/kvelzer/mpvtv/core/PlaybackServicePolicy.java"
 
 "$java_dir/bin/javac" -encoding UTF-8 -cp "$test_dir:$android_jar" \
     -d "$test_dir" \
