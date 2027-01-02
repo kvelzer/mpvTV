@@ -126,7 +126,8 @@ def apply_ffmpeg_selective_thumb(config_mak, subdirs):
 
 def compute_toolchain_fingerprint(cc_text, cxx_text, cross_ini_text, cross_cmake_text,
                                   base_cflags, arch_flags, section_flags, cc_version,
-                                  cross_thumb_ini_text='', thumb_components=(), ffmpeg_thumb_subdirs=()):
+                                  cross_thumb_ini_text='', thumb_components=(), ffmpeg_thumb_subdirs=(),
+                                  sources_lock_sha256=''):
     payload = json.dumps({
         'cc': cc_text,
         'cxx': cxx_text,
@@ -138,6 +139,7 @@ def compute_toolchain_fingerprint(cc_text, cxx_text, cross_ini_text, cross_cmake
         'section_flags': section_flags,
         'thumb_components': sorted(thumb_components),
         'ffmpeg_thumb_subdirs': list(ffmpeg_thumb_subdirs),
+        'sources_lock_sha256': sources_lock_sha256,
         'cc_version': cc_version,
     }, sort_keys=True).encode()
     return hashlib.sha256(payload).hexdigest()
@@ -263,12 +265,14 @@ needs_exe_wrapper = true
 '''
     if cc_version is None:
         cc_version = subprocess.check_output([tc['cc_bin'], '--version'], text=True).splitlines()[0].strip()
+    sources_lock_sha256 = hashlib.sha256((Path(__file__).with_name('sources.lock.json')).read_bytes()).hexdigest()
     fingerprint = compute_toolchain_fingerprint(
         cc_text, cxx_text, cross_ini_text, cross_cmake_text,
         base_cflags, arch_flags, section_flags, cc_version,
         cross_thumb_ini_text=cross_thumb_ini_text,
         thumb_components=thumb_components,
         ffmpeg_thumb_subdirs=ffmpeg_thumb_subdirs,
+        sources_lock_sha256=sources_lock_sha256,
     )
     files = {'cc': cc_text, 'cxx': cxx_text, 'cross.ini': cross_ini_text, 'cross.cmake': cross_cmake_text}
     if cross_thumb_ini_text:
@@ -277,6 +281,7 @@ needs_exe_wrapper = true
         'target': target, 'cpu': cpu, 'host': host, 'tc': tc, 'remap': remap,
         'arch_flags': arch_flags, 'section_flags': section_flags, 'base_cflags': base_cflags,
         'thumb_components': thumb_components, 'ffmpeg_thumb_subdirs': ffmpeg_thumb_subdirs,
+        'sources_lock_sha256': sources_lock_sha256,
         'c': c, 'cpp': cpp, 'cc_version': cc_version, 'fingerprint': fingerprint,
         'files': files,
     }
@@ -306,6 +311,7 @@ def verify_toolchain_files(abi, prefix=None, tools=None, tc=None, pkg_config=Non
         cross_thumb_ini_text=actual_texts.get('cross-thumb.ini', ''),
         thumb_components=spec['thumb_components'],
         ffmpeg_thumb_subdirs=spec['ffmpeg_thumb_subdirs'],
+        sources_lock_sha256=spec['sources_lock_sha256'],
     )
     if recorded != recomputed or recorded != spec['fingerprint']:
         raise ValueError(f'[{abi}] Toolchain fingerprint mismatch: recorded={recorded} expected={recomputed}')
@@ -366,12 +372,6 @@ def build(abi, component, adapter_output=None):
         log = logs / (name + '.log')
         source = ROOT / '.tools/mpv-spike' if name == 'mpv' else SOURCE / name
         build_dir = builds / name
-        if name == 'libass':
-            import libass_asm_align
-            derived = WORK / 'derived' / libass_asm_align.DIRECTORY
-            libass_asm_align.prepare(source, derived)
-            source = derived
-            build_dir = builds / libass_asm_align.DIRECTORY
         if name == 'libplacebo':
             import gl_fences
             derived = WORK / 'derived' / gl_fences.DIRECTORY
@@ -466,8 +466,13 @@ def build(abi, component, adapter_output=None):
         elif name == 'libunibreak':
             # Run autoreconf in an isolated derived copy so .tools/engine-src/libunibreak stays pristine.
             derived_ub = WORK / 'derived/libunibreak'
+            ub_commit = subprocess.check_output(['git', '-C', str(source), 'rev-parse', 'HEAD'], text=True).strip()
+            marker = derived_ub / '.source-commit'
+            if derived_ub.exists() and (not marker.is_file() or marker.read_text().strip() != ub_commit):
+                shutil.rmtree(derived_ub)
             if not derived_ub.exists():
                 shutil.copytree(source, derived_ub, symlinks=True)
+                marker.write_text(ub_commit + '\n')
             if not (derived_ub / 'configure').exists():
                 call(['autoreconf', '-fi'], derived_ub, env, log)
             build_dir.mkdir(exist_ok=True)

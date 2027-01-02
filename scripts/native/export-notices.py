@@ -137,7 +137,10 @@ def main():
     headers = {
         'ffmpeg': ['libavcodec/jfdctfst.c', 'libavcodec/jfdctint_template.c', 'libavcodec/jrevdct.c'],
         'freetype': ['src/gzip/zlib.h', 'src/base/fthash.c', 'include/freetype/internal/fthash.h',
-                     'src/autofit/ft-hb.c', 'src/autofit/ft-hb.h', 'include/freetype/freetype.h'],
+                     'src/autofit/ft-hb.c', 'src/autofit/ft-hb.h',
+                     'src/autofit/ft-hb-ft.c', 'src/autofit/ft-hb-decls.h',
+                     'src/autofit/ft-hb-types.h', 'src/autofit/hb-script-list.h',
+                     'include/freetype/freetype.h'],
         'fribidi': ['lib/fribidi.c'],
         'mbedtls': ['3rdparty/everest/library/everest.c',
                     '3rdparty/everest/library/legacy/Hacl_Curve25519.c',

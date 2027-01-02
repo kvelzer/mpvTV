@@ -10,8 +10,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'scripts/native'))
 
-import libass_asm_align
-
 spec = importlib.util.spec_from_file_location('build_engine', ROOT / 'scripts/native/build-engine.py')
 build_engine = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(build_engine)
@@ -40,7 +38,12 @@ def test_toolchain_fingerprint_invalidation():
             ['-ffunction-sections', '-fdata-sections'], 'clang 21',
             cross_thumb_ini_text='thumb-ini', thumb_components=['mpv'], ffmpeg_thumb_subdirs=['libavformat'],
         )
-        assert fp1 != fp2 and fp1 != fp3 and fp2 != fp3
+        fp4 = build_engine.compute_toolchain_fingerprint(
+            'cc1', 'cxx1', 'ini1', 'cmake1', '-O2 -fPIC', ['-mfloat-abi=softfp', '-mfpu=neon'],
+            ['-ffunction-sections', '-fdata-sections'], 'clang 21',
+            sources_lock_sha256='abc123',
+        )
+        assert fp1 != fp2 and fp1 != fp3 and fp2 != fp3 and fp1 != fp4
 
         # 1. Empty workspace initializes fingerprint cleanly
         assert build_engine.reconcile_toolchain_state('armeabi-v7a', 'all', fp1, builds, prefix, tools, logs) == 'initialized'
@@ -160,34 +163,14 @@ def test_verify_toolchain_files_tamper_detection():
     _run_tamper_suite('arm64-v8a')
 
 
-def test_libass_asm_align_patch():
+def test_libass_upstream_aarch64_align():
     real_libass = ROOT / '.tools/engine-src/libass'
     if not real_libass.is_dir():
         print('Native build hygiene: skipped real libass tree check (upstream mirror absent in CI)')
         return
-    with tempfile.TemporaryDirectory() as td:
-        base = Path(td)
-        upstream = base / 'upstream'
-        derived = base / 'derived'
-        for rel in libass_asm_align.UPSTREAM:
-            dst = upstream / rel
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            dst.write_bytes((real_libass / rel).read_bytes())
-        libass_asm_align.prepare(upstream, derived)
-        meta = libass_asm_align.verify(upstream, derived)
-        assert len(meta['derived_files']) == 3
-        for rel in libass_asm_align.UPSTREAM:
-            text = (derived / rel).read_text()
-            assert 'align=4' in text and 'align=16' not in text
-            assert 'Modified 2027-01-02 by kvelzer for mpvTV' in text
-        # Tamper detection
-        first_rel = next(iter(libass_asm_align.UPSTREAM))
-        (derived / first_rel).write_bytes((upstream / first_rel).read_bytes())
-        try:
-            libass_asm_align.verify(upstream, derived)
-            raise AssertionError('Expected libass_asm_align.verify to reject unpatched file')
-        except ValueError as exc:
-            assert first_rel in str(exc)
+    for rel in ('libass/aarch64/blend_bitmaps.S', 'libass/aarch64/blur.S', 'libass/aarch64/rasterizer.S'):
+        text = (real_libass / rel).read_text()
+        assert 'align=4' in text and 'align=16' not in text, f'Unexpected .align in {rel}'
 
 
 def test_ffmpeg_selective_thumb_config_mak():
@@ -208,5 +191,5 @@ if __name__ == '__main__':
     test_toolchain_fingerprint_invalidation()
     test_verify_toolchain_files_tamper_detection()
     test_ffmpeg_selective_thumb_config_mak()
-    test_libass_asm_align_patch()
+    test_libass_upstream_aarch64_align()
     print('Native build hygiene checks passed')

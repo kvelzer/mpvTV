@@ -108,21 +108,20 @@ def verify(abi, library_path=None, link_map_path=None, output_dir=None):
     gl_patch['compile_commands_sha256'] = digest(gl_commands)
     gl_patch['compiled_source_directory'] = str(gl_source.resolve())
 
-    import libass_asm_align
-    ass_source = ROOT / 'work/engine/derived' / libass_asm_align.DIRECTORY
-    ass_patch = libass_asm_align.verify(ROOT / '.tools/engine-src/libass', ass_source)
-    ass_commands = ROOT / 'work/engine/build' / abi / libass_asm_align.DIRECTORY / 'compile_commands.json'
+    ass_source = ROOT / '.tools/engine-src/libass'
+    ass_commands = ROOT / 'work/engine/build' / abi / 'libass/compile_commands.json'
     ass_rows = json.loads(ass_commands.read_text())
     ass_c_compiled = [(Path(row['directory']) / row['file']).resolve()
                       for row in ass_rows if row['file'].endswith('ass_render.c')]
     assert ass_c_compiled == [(ass_source / 'libass/ass_render.c').resolve()], 'Unexpected libass compiled source'
     if abi == 'arm64-v8a':
-        for rel in libass_asm_align.UPSTREAM:
+        for rel in ('libass/aarch64/blend_bitmaps.S', 'libass/aarch64/blur.S', 'libass/aarch64/rasterizer.S'):
             matched = [(Path(row['directory']) / row['file']).resolve()
                        for row in ass_rows if row['file'].endswith(rel)]
             assert matched == [(ass_source / rel).resolve()], f'Unexpected libass AArch64 ASM source: {rel}'
-    ass_patch['compile_commands_sha256'] = digest(ass_commands)
-    ass_patch['compiled_source_directory'] = str(ass_source.resolve())
+            asm_text = (ass_source / rel).read_text()
+            assert 'align=4' in asm_text and 'align=16' not in asm_text, (
+                f'Unexpected AArch64 .align exponent in upstream {rel}')
     captures = {}
     import importlib.util
     patch_spec = importlib.util.spec_from_file_location('http_origin', ROOT / 'scripts/native/http-origin.py')
@@ -195,6 +194,7 @@ def verify(abi, library_path=None, link_map_path=None, output_dir=None):
                     | {'Java_io_github_kvelzer_mpvtv_core_NativeFileOps_' + name for name in FILE_JNI_METHODS})
     assert set(re.findall(r'\bJava_\w+', captures['dyn-symbols'])) == expected_jni, 'Unexpected JNI export'
     assert not re.search(r'UND\s+renameat2(?:@|\s|$)', captures['dyn-symbols']), 'API30 libc renameat2 import is forbidden'
+    assert not re.search(r'UND\s+getrandom(?:@|\s|$)', captures['dyn-symbols']), 'API28 libc getrandom import is forbidden'
     assert re.search(r'UND\s+syscall@LIBC', captures['dyn-symbols']), 'Generic API21 syscall binding absent'
     assert 'libc++' not in captures['dynamic']
     assert re.search(r'UND\s+unlinkat@LIBC', captures['dyn-symbols']), 'API21 unlinkat binding absent'
@@ -324,7 +324,7 @@ def verify(abi, library_path=None, link_map_path=None, output_dir=None):
     verified_fingerprint = build_engine.verify_toolchain_files(abi)
 
     # Verify libass AArch64 NEON assembly & 16-byte .rodata alignment on arm64-v8a.
-    libass_cfg_text = (ROOT / 'work/engine/build' / abi / libass_asm_align.DIRECTORY / 'config.h').read_text()
+    libass_cfg_text = (ROOT / 'work/engine/build' / abi / 'libass/config.h').read_text()
     libass_asm_enabled = bool(re.search(r'^#define\s+CONFIG_ASM\s+1\b', libass_cfg_text, re.M))
     libass_max_rodata_align = None
     if abi == 'arm64-v8a':
@@ -399,7 +399,6 @@ def verify(abi, library_path=None, link_map_path=None, output_dir=None):
               'sources': sources, 'link_archives': archive_rows, 'http_origin_patch': http_patch, 'stream_tags_patch': tag_patch,
               'subtitle_cues_patch': cue_patch, 'rtp_input_patch': rtp_patch, 'spdif_passthrough_patch': spdif_patch,
               'embed_sub_overlay_patch': embed_patch, 'gl_fences_patch': gl_patch,
-              'libass_asm_align_patch': ass_patch,
               'bounded_regions': {'jni_method': 'nativeSetRegion', 'private_helpers': region_symbols, 'api21_pread64_import': True},
               'compiled_capability_flags': {key: flags.get('CONFIG_' + key) for key in capability_keys},
               'link_map_sha256': digest(link_map), 'adapter_source_sha256': digest(ROOT / 'app/src/main/cpp/mpvtv_mpv.c'),

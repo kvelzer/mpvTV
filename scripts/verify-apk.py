@@ -116,7 +116,6 @@ def main():
                 ('spdif_passthrough_patch', 'scripts/native/spdif-passthrough.py'),
                 ('embed_sub_overlay_patch', 'scripts/native/embed-sub-overlay.py'),
                 ('gl_fences_patch', 'scripts/native/gl_fences.py'),
-                ('libass_asm_align_patch', 'scripts/native/libass_asm_align.py'),
                 ('http_origin_patch', 'scripts/native/http-origin.py'),
             ):
                 if recorded.get(patch_key, {}).get('generator_sha256') != sha256((ROOT / script_rel).read_bytes()):
